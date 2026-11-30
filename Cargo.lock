@@ -37,6 +37,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ansi-to-tui"
+version = "9.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "818397e178e5f9b7a55c5256f319be4a326c778d0af6184152a876a1a97aca84"
+dependencies = [
+ "lru",
+ "nom 8.0.0",
+ "ratatui-core",
+ "simdutf8",
+ "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3697,7 +3711,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "rvpm"
 version = "3.52.0"
 dependencies = [
- "ansi-to-tui",
+ "ansi-to-tui 9.0.0",
  "anyhow",
  "async-trait",
  "clap",
@@ -4598,7 +4612,7 @@ version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cfb7c11a39510870d32639a98de09d95cd68f1be22a5526617d26c39de07a22"
 dependencies = [
- "ansi-to-tui",
+ "ansi-to-tui 8.0.1",
  "itertools 0.15.0",
  "pulldown-cmark",
  "ratatui-core",
