@@ -352,7 +352,7 @@ fn omp_model_args(omp: &crate::config::OmpOptions) -> Vec<String> {
 ///
 /// `message_end` / `turn_end` は 1 message、`agent_end` は全 messages を持つ。
 /// `agent_end` は tool call で終わった run では出ないので、どれか 1 つに頼らず
-/// 全 event の assistant text block のうち **最後の非空** を回答とする。thinking /
+/// 全 event の assistant message のうち **最後の非空** の text を回答とする。thinking /
 /// tool 出力 / 非 JSON 行は無視。回答が無ければエラー (生 stdout を返すと JSONL
 /// 内の文字列を XML tag parser が誤認しうる)。
 fn extract_omp_answer(stdout: &str) -> Result<String> {
@@ -377,13 +377,17 @@ fn extract_omp_answer(stdout: &str) -> Result<String> {
             let Some(parts) = message.get("content").and_then(|c| c.as_array()) else {
                 continue;
             };
+            let mut message_text = String::new();
             for part in parts {
                 if part.get("type").and_then(|t| t.as_str()) == Some("text")
                     && let Some(t) = part.get("text").and_then(|t| t.as_str())
-                    && !t.trim().is_empty()
                 {
-                    text = t.trim().to_owned();
+                    message_text.push_str(t);
                 }
+            }
+            let message_text = message_text.trim();
+            if !message_text.is_empty() {
+                text = message_text.to_owned();
             }
         }
     }
@@ -1103,6 +1107,20 @@ mod tests {
     fn omp_answer_reads_agent_end_messages() {
         let stdout = r#"{"type":"agent_end","messages":[{"role":"user","content":[{"type":"text","text":"q"}]},{"role":"assistant","content":[{"type":"text","text":"final"}]}]}"#;
         assert_eq!(extract_omp_answer(stdout).unwrap(), "final");
+    }
+
+    #[test]
+    fn omp_answer_preserves_all_text_blocks_in_latest_message() {
+        let stdout = [
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"earlier answer"}]}}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"<rvpm:plugin_entry>url = \"owner/repo\"</rvpm:plugin_entry>\n"},{"type":"thinking","thinking":"ignore"},{"type":"text","text":"<rvpm:explanation>ok</rvpm:explanation>"}]}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":" "},{"type":"toolCall","name":"x"}]}}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_omp_answer(&stdout).unwrap(),
+            "<rvpm:plugin_entry>url = \"owner/repo\"</rvpm:plugin_entry>\n<rvpm:explanation>ok</rvpm:explanation>"
+        );
     }
 
     #[test]
