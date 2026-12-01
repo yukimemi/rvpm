@@ -68,10 +68,7 @@ pub(crate) fn looks_like_local_path(s: &str) -> bool {
     }
     // Windows drive letter: `C:`, `d:` 等
     let bytes = s.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        return true;
-    }
-    false
+    bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic()
 }
 
 /// GitHub owner 名の許容文字集合 (alphanumeric と hyphen)。
