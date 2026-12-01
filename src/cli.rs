@@ -165,7 +165,7 @@ enum Commands {
         no_lazy: bool,
 
         /// AI backend for this `add`. Replaces the static-scan + auto-lazy path:
-        /// the chosen CLI (`claude` / `agy` / `codex` / `opencode`) reads the
+        /// the chosen CLI (`claude` / `agy` / `codex` / `opencode` / `omp`) reads the
         /// plugin's README + your config and proposes the full `[[plugins]]`
         /// block plus any per-plugin hook files. Overrides `options.ai` for this
         /// call. `gemini` is deprecated — prefer `agy`, its successor.

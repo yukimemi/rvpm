@@ -162,6 +162,10 @@ pub struct Options {
     /// 自動 fallback はしない — user の意図 = AI を使うが明示的なため)。
     #[serde(default)]
     pub ai: AiBackend,
+    /// `[options.omp]` — model / thinking-level overrides, used only when the
+    /// effective AI backend is `omp`. Unset fields defer to omp's own settings.
+    #[serde(default)]
+    pub omp: OmpOptions,
     /// AI 出力の自然言語 (#93)。`<rvpm:explanation>` の本文や、対話モードでの
     /// 応答言語に反映される。XML tag 構造そのものは英語固定。
     ///
@@ -280,6 +284,8 @@ pub enum AiBackend {
     Codex,
     /// Spawn the `opencode` CLI as a subprocess.
     Opencode,
+    /// Spawn the `omp` (Oh My Pi) CLI as a subprocess.
+    Omp,
 }
 
 impl Default for Options {
@@ -305,10 +311,50 @@ impl Default for Options {
             cooldown: None,
             auto_lazy: AutoLazyPolicy::default(),
             ai: AiBackend::default(),
+            omp: OmpOptions::default(),
             ai_language: default_ai_language(),
             auto_update: None,
             auto_update_check: None,
             update_check_interval: None,
+        }
+    }
+}
+
+/// `[options.omp]`: how rvpm drives the `omp` CLI when `ai = "omp"`.
+#[derive(Debug, Deserialize, PartialEq, Eq, Default, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct OmpOptions {
+    /// Passed as `--model` (fuzzy `"opus"` or exact `"provider/model"`).
+    pub model: Option<String>,
+    /// Passed as `--thinking`.
+    pub thinking: Option<OmpThinking>,
+}
+
+/// Accepted `omp --thinking` levels.
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum OmpThinking {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+    Auto,
+}
+
+impl OmpThinking {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OmpThinking::Off => "off",
+            OmpThinking::Minimal => "minimal",
+            OmpThinking::Low => "low",
+            OmpThinking::Medium => "medium",
+            OmpThinking::High => "high",
+            OmpThinking::Xhigh => "xhigh",
+            OmpThinking::Max => "max",
+            OmpThinking::Auto => "auto",
         }
     }
 }

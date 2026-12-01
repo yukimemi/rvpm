@@ -1489,6 +1489,7 @@ mod tests {
                 cooldown: None,
                 auto_lazy: crate::config::AutoLazyPolicy::Ask,
                 ai: crate::config::AiBackend::Off,
+                omp: crate::config::OmpOptions::default(),
                 ai_language: "en".to_string(),
                 auto_update: None,
                 auto_update_check: None,
