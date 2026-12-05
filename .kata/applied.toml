@@ -1,9 +1,9 @@
 preset = "github.com/yukimemi/pj-presets:rust-cli"
-applied_at = "2026-12-04T03:24:22.176101341Z"
+applied_at = "2026-12-05T03:22:40.894477663Z"
 
 [[templates]]
 source = "github.com/yukimemi/pj-base"
-rev = "fde196ac259b1acde901d0cbc91516ae2fbd7bfb"
+rev = "2bfeb32ed9befa8f3c410ed29a3954ee286d19e8"
 version = "0.18.0"
 
 [[templates]]
