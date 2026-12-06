@@ -446,8 +446,8 @@ fn read_remote_head(dst: &Path) -> Result<Option<String>> {
         // それ以外の運用エラー (破損した ref 等) は警告して held-back 判定を
         // 黙って無効化しない (resilience: 警告は出すが処理は続行)。
         let tracking = format!("refs/remotes/{}/{}", remote_name, tracked_branch);
-        match repo.find_reference(&tracking) {
-            Ok(mut tr) => match tr.peel_to_id() {
+        match repo.try_find_reference(&tracking) {
+            Ok(Some(mut tr)) => match tr.peel_to_id() {
                 Ok(id) => return Ok(Some(id.detach().to_string())),
                 Err(e) => eprintln!(
                     "Warning: failed to peel tracking ref {} in {}: {}",
@@ -456,7 +456,7 @@ fn read_remote_head(dst: &Path) -> Result<Option<String>> {
                     e
                 ),
             },
-            Err(gix::reference::find::existing::Error::NotFound { .. }) => {}
+            Ok(None) => {}
             Err(e) => eprintln!(
                 "Warning: failed to read tracking ref {} in {}: {}",
                 tracking,
@@ -1185,7 +1185,7 @@ fn gix_checkout_head(repo: &gix::Repository) -> Result<()> {
     .map_err(|e| anyhow::anyhow!("checkout failed: {}", e))?;
 
     index_file
-        .write(Default::default())
+        .write(Default::default(), repo.refs.shared_repository_permissions)
         .map_err(|e| anyhow::anyhow!("write index: {}", e))?;
 
     Ok(())
