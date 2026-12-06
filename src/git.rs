@@ -446,8 +446,8 @@ fn read_remote_head(dst: &Path) -> Result<Option<String>> {
         // それ以外の運用エラー (破損した ref 等) は警告して held-back 判定を
         // 黙って無効化しない (resilience: 警告は出すが処理は続行)。
         let tracking = format!("refs/remotes/{}/{}", remote_name, tracked_branch);
-        match repo.find_reference(&tracking) {
-            Ok(mut tr) => match tr.peel_to_id() {
+        match repo.try_find_reference(&tracking) {
+            Ok(Some(mut tr)) => match tr.peel_to_id() {
                 Ok(id) => return Ok(Some(id.detach().to_string())),
                 Err(e) => eprintln!(
                     "Warning: failed to peel tracking ref {} in {}: {}",
@@ -456,7 +456,7 @@ fn read_remote_head(dst: &Path) -> Result<Option<String>> {
                     e
                 ),
             },
-            Err(gix::reference::find::existing::Error::NotFound { .. }) => {}
+            Ok(None) => {}
             Err(e) => eprintln!(
                 "Warning: failed to read tracking ref {} in {}: {}",
                 tracking,
@@ -1185,7 +1185,7 @@ fn gix_checkout_head(repo: &gix::Repository) -> Result<()> {
     .map_err(|e| anyhow::anyhow!("checkout failed: {}", e))?;
 
     index_file
-        .write(Default::default())
+        .write(Default::default(), repo.refs.shared_repository_permissions)
         .map_err(|e| anyhow::anyhow!("write index: {}", e))?;
 
     Ok(())
@@ -1333,8 +1333,31 @@ mod tests {
     use tempfile::tempdir;
     use tokio::process::Command;
 
-    fn git_cmd(dir: &Path) -> Command {
-        let mut cmd = Command::new("git");
+    fn fixture_git_cmd(dir: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        // Git hooks export repository-local variables (including an absolute
+        // GIT_DIR in linked worktrees). A fixture must operate on `dir`, not
+        // the repository running the test suite. These are the variables
+        // listed by `git rev-parse --local-env-vars`.
+        for key in [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_GRAFT_FILE",
+            "GIT_INDEX_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_PREFIX",
+            "GIT_SHALLOW_FILE",
+            "GIT_COMMON_DIR",
+        ] {
+            cmd.env_remove(key);
+        }
         cmd.current_dir(dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", dir.join(".gitconfig-test"))
@@ -1343,6 +1366,10 @@ mod tests {
             .env("GIT_COMMITTER_NAME", "test")
             .env("GIT_COMMITTER_EMAIL", "test@test.com");
         cmd
+    }
+
+    fn git_cmd(dir: &Path) -> Command {
+        fixture_git_cmd(dir).into()
     }
 
     // Ensures the test process itself has a committer identity gix can find,
@@ -1378,17 +1405,18 @@ mod tests {
     // hence both the per-repo write and the process-level env var below.
     async fn git_init_with_user(dir: &Path) {
         ensure_committer_env();
-        git_cmd(dir).args(["init"]).output().await.unwrap();
-        git_cmd(dir)
-            .args(["config", "user.name", "test"])
-            .output()
-            .await
-            .unwrap();
-        git_cmd(dir)
-            .args(["config", "user.email", "test@test.com"])
-            .output()
-            .await
-            .unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.name", "test"],
+            &["config", "user.email", "test@test.com"],
+        ] {
+            let output = git_cmd(dir).args(args).output().await.unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[tokio::test]
@@ -3305,11 +3333,13 @@ mod tests {
         let root = tempdir().unwrap();
         let dst = root.path().join("dst");
         std::fs::create_dir_all(&dst).unwrap();
-        std::process::Command::new("git")
-            .args(["init", "-q", "-b", "main"])
-            .current_dir(&dst)
-            .status()
-            .unwrap();
+        assert!(
+            fixture_git_cmd(&dst)
+                .args(["init", "-q", "-b", "main"])
+                .status()
+                .unwrap()
+                .success()
+        );
         fs::write(
             dst.join(".git").join("config"),
             format!(
