@@ -13,6 +13,7 @@
 //   - 擬似グループ ([merged] / [runtime] 等): DarkGray で控えめ
 
 use crate::profile::{GROUP_USER, PhaseTime, ProfileReport, RequireNode, is_group_name};
+use crate::tui::{UiTerminal, buffered_terminal};
 use anyhow::Result;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -21,7 +22,6 @@ use crossterm::{
 };
 use ratatui::{
     Frame,
-    backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -460,8 +460,7 @@ pub fn run(report: ProfileReport, urls: std::collections::HashMap<String, String
 
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = ratatui::Terminal::new(backend)?;
+    let mut terminal = buffered_terminal(stdout)?;
 
     let mut state = ProfileTuiState::new(report, urls);
     let result = run_loop(&mut terminal, &mut state);
@@ -471,10 +470,7 @@ pub fn run(report: ProfileReport, urls: std::collections::HashMap<String, String
     result
 }
 
-fn run_loop(
-    terminal: &mut ratatui::Terminal<CrosstermBackend<std::io::Stdout>>,
-    state: &mut ProfileTuiState,
-) -> Result<()> {
+fn run_loop(terminal: &mut UiTerminal, state: &mut ProfileTuiState) -> Result<()> {
     loop {
         terminal.draw(|f| draw(f, state))?; // state は &mut で渡す (ratatui の state mutation を失わないため)
         if event::poll(std::time::Duration::from_millis(100))?
