@@ -39,8 +39,7 @@ pub(crate) async fn run_list(no_tui: bool) -> Result<bool> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = ratatui::Terminal::new(backend)?;
+    let mut terminal = buffered_terminal(stdout)?;
 
     // 先頭に空文字 sentinel を入れて [ Global hooks ] の仮想行にする (rvpm edit
     // と同じ感覚で list TUI からも `e` キーで global edit に飛べるように)。
@@ -72,9 +71,7 @@ pub(crate) async fn run_list(no_tui: bool) -> Result<bool> {
     let mut goto_browse = false;
 
     // サブコマンド実行前の TUI 退避 (raw mode OFF + 通常スクリーン復帰 + カーソル表示)。
-    fn leave_tui(
-        terminal: &mut ratatui::Terminal<CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<()> {
+    fn leave_tui(terminal: &mut UiTerminal) -> Result<()> {
         disable_raw_mode()?;
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()?;
@@ -151,7 +148,7 @@ pub(crate) async fn run_list(no_tui: bool) -> Result<bool> {
     );
     fn reload_state(
         config_path: &Path,
-        terminal: &mut ratatui::Terminal<CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut UiTerminal,
         _icons: &crate::tui::Icons,
     ) -> Result<ReloadState> {
         // ── 1. 先に TUI に復帰 ──

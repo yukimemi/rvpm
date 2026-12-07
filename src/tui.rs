@@ -1,5 +1,6 @@
 use ratatui::{
     Frame,
+    backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -9,7 +10,16 @@ use ratatui::{
     },
 };
 use std::collections::HashMap;
+use std::io::{self, BufWriter, Stdout};
 use std::time::Instant;
+
+pub(crate) type UiTerminal = ratatui::Terminal<CrosstermBackend<BufWriter<Stdout>>>;
+
+pub(crate) fn buffered_terminal(stdout: Stdout) -> io::Result<UiTerminal> {
+    // セル単位の書き込みをまとめ、描画フレームの flush まで保持する。
+    let output = BufWriter::with_capacity(64 * 1024, stdout);
+    ratatui::Terminal::new(CrosstermBackend::new(output))
+}
 
 /// Sync の UI で Syncing 状態の行に使う braille スピナーのフレーム。
 /// 80ms 毎に次のフレームへ (12.5fps 程度)。

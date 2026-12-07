@@ -12,7 +12,7 @@ use crate::merge::*;
 use crate::paths::*;
 use crate::plugin_build::*;
 use crate::tera_raw::sanitize_tera_raw;
-use crate::tui::{PluginStatus, TuiState};
+use crate::tui::{PluginStatus, TuiState, UiTerminal, buffered_terminal};
 use crate::url::*;
 use crate::*;
 use anyhow::{Context, Result};
@@ -21,7 +21,6 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use dialoguer::{FuzzySelect, Select};
-use ratatui::backend::CrosstermBackend;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;

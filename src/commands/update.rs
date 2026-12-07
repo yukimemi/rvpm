@@ -56,8 +56,7 @@ pub(crate) async fn run_update(query: Option<String>, no_cooldown: bool) -> Resu
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = ratatui::Terminal::new(backend)?;
+    let mut terminal = buffered_terminal(stdout)?;
     let mut tui_state = TuiState::new(urls);
     let (tx, mut rx) = mpsc::channel::<(String, PluginStatus)>(100);
 

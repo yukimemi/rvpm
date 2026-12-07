@@ -63,8 +63,7 @@ pub(crate) async fn run_browse() -> Result<bool> {
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = ratatui::Terminal::new(backend)?;
+    let mut terminal = buffered_terminal(stdout)?;
 
     // 人気プラグインの結果を待つ
     if let Ok(Ok(repos)) = popular.await {
