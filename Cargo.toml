@@ -39,7 +39,7 @@ toml = "1.2.3"
 toml_edit = "0.25.21"
 
 # CLI subprocess discovery (`claude` / `agy` / `codex` on PATH for AI add #93).
-which = "8.0.6"
+which = "8.0.7"
 
 # Self-update (`rvpm self-update`, background auto-update / check banner) — #125
 kaishin = "0.7.5"
