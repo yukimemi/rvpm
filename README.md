@@ -427,7 +427,9 @@ delegates the design of the `[[plugins]]` entry to the AI:
 ai = "claude"           # "off" (default) | "claude" | "agy" | "codex" | "opencode" | "omp" | "gemini" (deprecated)
 ai_language = "en"      # explanation language; structural output stays English
 
-# Only read when ai = "omp"; unset fields defer to omp's own settings.
+# Applied when the effective backend is omp (including --ai omp).
+# Checked on config load regardless of backend; invalid or unknown fields warn
+# and are ignored. Unset fields defer to omp's own settings.
 # [options.omp]
 # model    = "opus"     # omp --model (fuzzy name or "provider/model")
 # thinking = "high"     # omp --thinking: off|minimal|low|medium|high|xhigh|max|auto
@@ -448,7 +450,7 @@ What it does:
 2. Builds a prompt from rvpm's TOML schema, the plugin's `README` + `doc/`,
    your current `config.toml` + `plugins/` tree, and any **existing
    per-plugin hook files** already on disk.
-3. Invokes the chosen CLI one-shot (`claude -p` / `codex exec` / `opencode run` / `omp -p --mode=json`,
+3. Invokes the chosen CLI one-shot (`claude -p` / `codex exec` / `opencode run` / `omp -p --mode=json --no-session --no-tools`,
    all reading the prompt from stdin). `agy` is the exception: its `-p` takes the
    prompt as a flag value and never reads stdin, so rvpm writes the prompt to a
    temp file and passes `agy -p "@<path>"` (the prompt grows past the Windows

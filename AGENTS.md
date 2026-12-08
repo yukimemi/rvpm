@@ -89,7 +89,8 @@ concurrency = 16
 # The XML tag structure itself is fixed in English (for parse stability).
 # ai_language = "ja"
 
-# [options.omp]  # only read when ai = "omp"; unset fields defer to omp itself
+# [options.omp]  # applied when the effective backend is omp (including --ai omp)
+# Unset or invalid fields defer to omp itself; unknown/invalid fields warn on config load.
 # model    = "opus"   # omp --model
 # thinking = "high"   # omp --thinking (off|minimal|low|medium|high|xhigh|max|auto)
 

@@ -321,13 +321,34 @@ impl Default for Options {
 }
 
 /// `[options.omp]`: how rvpm drives the `omp` CLI when `ai = "omp"`.
-#[derive(Debug, Deserialize, PartialEq, Eq, Default, Clone)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, PartialEq, Eq, Default, Clone)]
 pub struct OmpOptions {
     /// Passed as `--model` (fuzzy `"opus"` or exact `"provider/model"`).
     pub model: Option<String>,
     /// Passed as `--thinking`.
     pub thinking: Option<OmpThinking>,
+}
+
+impl<'de> Deserialize<'de> for OmpOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut options = Self::default();
+        for (key, value) in toml::Table::deserialize(deserializer)? {
+            let result = match key.as_str() {
+                "model" => value.try_into().map(|model| options.model = Some(model)),
+                "thinking" => value
+                    .try_into()
+                    .map(|thinking| options.thinking = Some(thinking)),
+                _ => {
+                    eprintln!("Warning: unknown [options.omp] key `{key}`; ignoring");
+                    continue;
+                }
+            };
+            if let Err(err) = result {
+                eprintln!("Warning: invalid options.omp.{key}: {err}; ignoring");
+            }
+        }
+        Ok(options)
+    }
 }
 
 /// Accepted `omp --thinking` levels.

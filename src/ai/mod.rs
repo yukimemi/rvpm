@@ -1079,8 +1079,17 @@ mod tests {
         assert_eq!(cfg.options.ai, AiBackend::Omp);
         assert_eq!(cfg.options.omp.model.as_deref(), Some("opus"));
         assert_eq!(cfg.options.omp.thinking, Some(OmpThinking::Xhigh));
-        let bad = toml::from_str::<Config>("[options.omp]\nthinking = \"bogus\"\n");
-        assert!(bad.is_err());
+        let bad: Config = toml::from_str(
+            "[options]\nai = \"off\"\n[options.omp]\nmodel = \"opus\"\nthinking = \"bogus\"\nunknown = true\n",
+        )
+        .unwrap();
+        assert_eq!(bad.options.ai, AiBackend::Off);
+        assert_eq!(bad.options.omp.model.as_deref(), Some("opus"));
+        assert_eq!(bad.options.omp.thinking, None);
+        let bad_model: Config =
+            toml::from_str("[options.omp]\nmodel = 42\nthinking = \"high\"\n").unwrap();
+        assert_eq!(bad_model.options.omp.model, None);
+        assert_eq!(bad_model.options.omp.thinking, Some(OmpThinking::High));
         let default: Config = toml::from_str("[options]\n").unwrap();
         assert_eq!(default.options.omp, crate::config::OmpOptions::default());
     }
