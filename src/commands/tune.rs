@@ -74,6 +74,7 @@ pub(crate) async fn run_tune(
         &config_path,
         &current_entry_toml,
         &config.options.ai_language,
+        &config.options.omp,
         config.options.chezmoi,
     )
     .await

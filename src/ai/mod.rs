@@ -43,6 +43,9 @@ pub enum Backend {
     Agy,
     Codex,
     Opencode,
+    /// Oh My Pi (`omp`) — one-shot via `-p --mode=json`, answer extracted from
+    /// the JSONL event stream ([`extract_omp_answer`]).
+    Omp,
 }
 
 /// `crate::config::AiBackend` (Off を含む TOML 設定型) → 実行時 `Backend` 変換。
@@ -59,6 +62,7 @@ impl TryFrom<crate::config::AiBackend> for Backend {
             crate::config::AiBackend::Agy => Ok(Backend::Agy),
             crate::config::AiBackend::Codex => Ok(Backend::Codex),
             crate::config::AiBackend::Opencode => Ok(Backend::Opencode),
+            crate::config::AiBackend::Omp => Ok(Backend::Omp),
             crate::config::AiBackend::Off => Err(()),
         }
     }
@@ -73,6 +77,7 @@ impl Backend {
             Backend::Agy => "agy",
             Backend::Codex => "codex",
             Backend::Opencode => "opencode",
+            Backend::Omp => "omp",
         }
     }
 
@@ -91,6 +96,7 @@ impl Backend {
             Backend::Agy => "Antigravity",
             Backend::Codex => "Codex",
             Backend::Opencode => "OpenCode",
+            Backend::Omp => "Oh My Pi",
         }
     }
 }
@@ -238,6 +244,7 @@ pub fn ensure_cli_installed(backend: Backend) -> Result<()> {
         Backend::Agy => "https://antigravity.google/cli",
         Backend::Codex => "https://github.com/openai/codex",
         Backend::Opencode => "https://opencode.ai",
+        Backend::Omp => "https://github.com/can1357/oh-my-pi",
     };
     Err(anyhow!(
         "AI backend `{cli}` is not on PATH. Install it first ({hint}) or pass a different `--ai` flag."
@@ -247,7 +254,7 @@ pub fn ensure_cli_installed(backend: Backend) -> Result<()> {
 /// prompt を CLI にどう渡すか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptDelivery {
-    /// stdin に書いて close する (claude / gemini / codex / opencode)。
+    /// stdin に書いて close する (claude / gemini / codex / opencode / omp)。
     Stdin,
     /// temp file に書き、`@<path>` 参照を引数で渡す (agy)。
     FileRef,
@@ -265,7 +272,7 @@ enum PromptDelivery {
 fn prompt_delivery(backend: Backend) -> PromptDelivery {
     match backend {
         Backend::Agy => PromptDelivery::FileRef,
-        Backend::Claude | Backend::Gemini | Backend::Codex | Backend::Opencode => {
+        Backend::Claude | Backend::Gemini | Backend::Codex | Backend::Opencode | Backend::Omp => {
             PromptDelivery::Stdin
         }
     }
@@ -282,7 +289,11 @@ fn prompt_delivery(backend: Backend) -> PromptDelivery {
 /// 自体は `invoke_oneshot` が守っているが、FileRef backend が増えたときや
 /// `prompt_file` の構築順を動かしたときに黙って壊れないよう、ここで明示的に
 /// エラーにしておく。
-fn oneshot_args(backend: Backend, prompt_path: Option<&Path>) -> Result<Vec<String>> {
+fn oneshot_args(
+    backend: Backend,
+    prompt_path: Option<&Path>,
+    omp: &crate::config::OmpOptions,
+) -> Result<Vec<String>> {
     let args = match backend {
         // claude / gemini: `-p -` で stdin から prompt を読む
         Backend::Claude | Backend::Gemini => vec!["-p".into(), "-".into()],
@@ -290,6 +301,19 @@ fn oneshot_args(backend: Backend, prompt_path: Option<&Path>) -> Result<Vec<Stri
         Backend::Codex => vec!["exec".into(), "-".into()],
         // opencode: `opencode run` で stdin から読み取り
         Backend::Opencode => vec!["run".into()],
+        // omp: print mode は stdin から prompt を読む。rvpm は毎ターン会話履歴を
+        // 再構築するので session は残さず、tool も全て無効 (prompt は自己完結)。
+        // `--auto-approve` は付けない。
+        Backend::Omp => {
+            let mut a: Vec<String> = vec![
+                "-p".into(),
+                "--mode=json".into(),
+                "--no-session".into(),
+                "--no-tools".into(),
+            ];
+            a.extend(omp_model_args(omp));
+            a
+        }
         // agy: `agy -p "@<path>"` — `@` が agy の file-context 参照構文
         Backend::Agy => {
             let path = prompt_path.ok_or_else(|| {
@@ -303,6 +327,77 @@ fn oneshot_args(backend: Backend, prompt_path: Option<&Path>) -> Result<Vec<Stri
         }
     };
     Ok(args)
+}
+
+/// `[options.omp]` → `--model` / `--thinking` 引数 (未指定は omp 自身の設定に委ねる)。
+fn omp_model_args(omp: &crate::config::OmpOptions) -> Vec<String> {
+    let mut a = Vec::new();
+    if let Some(m) = omp
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        a.push("--model".to_string());
+        a.push(m.to_string());
+    }
+    if let Some(t) = omp.thinking {
+        a.push("--thinking".to_string());
+        a.push(t.as_str().to_string());
+    }
+    a
+}
+
+/// `omp -p --mode=json` の JSONL event stream から最終回答を取り出す。
+///
+/// `message_end` / `turn_end` は 1 message、`agent_end` は全 messages を持つ。
+/// `agent_end` は tool call で終わった run では出ないので、どれか 1 つに頼らず
+/// 全 event の assistant message のうち **最後の非空** の text を回答とする。thinking /
+/// tool 出力 / 非 JSON 行は無視。回答が無ければエラー (生 stdout を返すと JSONL
+/// 内の文字列を XML tag parser が誤認しうる)。
+fn extract_omp_answer(stdout: &str) -> Result<String> {
+    let mut text = String::new();
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        let messages: Vec<&serde_json::Value> = match v.get("type").and_then(|t| t.as_str()) {
+            Some("agent_end") => v
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .map(|m| m.iter().collect())
+                .unwrap_or_default(),
+            Some("turn_end") | Some("message_end") => v.get("message").into_iter().collect(),
+            _ => continue,
+        };
+        for message in messages {
+            if message.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+                continue;
+            }
+            let Some(parts) = message.get("content").and_then(|c| c.as_array()) else {
+                continue;
+            };
+            let mut message_text = String::new();
+            for part in parts {
+                if part.get("type").and_then(|t| t.as_str()) == Some("text")
+                    && let Some(t) = part.get("text").and_then(|t| t.as_str())
+                {
+                    message_text.push_str(t);
+                }
+            }
+            let message_text = message_text.trim();
+            if !message_text.is_empty() {
+                text = message_text.to_owned();
+            }
+        }
+    }
+    if text.is_empty() {
+        return Err(anyhow!(
+            "omp produced no assistant text in its --mode=json output \
+             (set RVPM_AI_DUMP_RESPONSE=<path> to inspect the raw stream)"
+        ));
+    }
+    Ok(text)
 }
 
 /// [`PromptDelivery::FileRef`] 用の一時 prompt ファイル。drop で削除される。
@@ -360,7 +455,11 @@ impl TempPromptFile {
 /// 収まらないケース報告あり。300 秒なら現実的に余裕がある。
 /// `RVPM_AI_TIMEOUT_SECS` 環境変数で per-call 上書き可能 (ネットワーク遅延が
 /// 強い環境向け)。
-pub async fn invoke_oneshot(backend: Backend, prompt_text: &str) -> Result<String> {
+pub async fn invoke_oneshot(
+    backend: Backend,
+    prompt_text: &str,
+    omp: &crate::config::OmpOptions,
+) -> Result<String> {
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
     use tokio::time::{Duration, timeout};
@@ -389,6 +488,7 @@ pub async fn invoke_oneshot(backend: Backend, prompt_text: &str) -> Result<Strin
     cmd.args(oneshot_args(
         backend,
         prompt_file.as_ref().map(|f| f.path()),
+        omp,
     )?);
     cmd.stdin(match delivery {
         PromptDelivery::Stdin => std::process::Stdio::piped(),
@@ -464,6 +564,9 @@ pub async fn invoke_oneshot(backend: Backend, prompt_text: &str) -> Result<Strin
         }
     }
 
+    if backend == Backend::Omp {
+        return extract_omp_answer(&stdout);
+    }
     Ok(stdout)
 }
 
@@ -590,7 +693,7 @@ pub fn should_emit_merged_with(backend: Backend, get_env: impl Fn(&str) -> Optio
         Backend::Gemini => false,
         // agy は gemini-cli とは別コードベース (Go 実装) で `_recoverFromLoop`
         // を持たないため、Gemini の merged-OFF 特例は引き継がない。
-        Backend::Agy | Backend::Claude | Backend::Codex | Backend::Opencode => true,
+        Backend::Agy | Backend::Claude | Backend::Codex | Backend::Opencode | Backend::Omp => true,
     }
 }
 
@@ -615,7 +718,9 @@ fn first_message_strategy(backend: Backend) -> FirstMessageStrategy {
         // claude: `claude "<msg>"`
         // codex:  `codex  "<msg>"` (claude と同様 positional 仕様)
         // opencode: `opencode "<msg>"`
-        Backend::Claude | Backend::Codex | Backend::Opencode => FirstMessageStrategy::Positional,
+        Backend::Claude | Backend::Codex | Backend::Opencode | Backend::Omp => {
+            FirstMessageStrategy::Positional
+        }
         // gemini: `gemini -i "<msg>"` (`-p` だと one-shot non-interactive)
         // agy:    `agy -i "<msg>"` — `--prompt-interactive` の short alias で同形
         Backend::Gemini | Backend::Agy => FirstMessageStrategy::InteractiveFlag,
@@ -637,7 +742,11 @@ fn first_message_strategy(backend: Backend) -> FirstMessageStrategy {
 ///
 /// CLI 終了まで blocking wait するが、`spawn_blocking` で別 thread に逃がして
 /// Tokio executor は塞がない。
-pub async fn run_handoff(backend: Backend, prompt_text: &str) -> Result<()> {
+pub async fn run_handoff(
+    backend: Backend,
+    prompt_text: &str,
+    omp: &crate::config::OmpOptions,
+) -> Result<()> {
     use console::style;
 
     ensure_cli_installed(backend)?;
@@ -703,9 +812,15 @@ pub async fn run_handoff(backend: Backend, prompt_text: &str) -> Result<()> {
     let label = backend.cli_name().to_string();
     let program = resolved.program.clone();
     let prefix_args = resolved.prefix_args.clone();
+    let model_args = if backend == Backend::Omp {
+        omp_model_args(omp)
+    } else {
+        Vec::new()
+    };
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut cmd = std::process::Command::new(&program);
         cmd.args(&prefix_args);
+        cmd.args(&model_args);
         match strategy {
             FirstMessageStrategy::Positional => {
                 // claude "<msg>"
@@ -863,6 +978,7 @@ mod tests {
         assert_eq!(Backend::try_from(Cfg::Agy), Ok(Backend::Agy));
         assert_eq!(Backend::try_from(Cfg::Codex), Ok(Backend::Codex));
         assert_eq!(Backend::try_from(Cfg::Opencode), Ok(Backend::Opencode));
+        assert_eq!(Backend::try_from(Cfg::Omp), Ok(Backend::Omp));
         assert_eq!(Backend::try_from(Cfg::Off), Err(()));
     }
 
@@ -874,43 +990,170 @@ mod tests {
         assert!(should_emit_merged_with(Backend::Claude, no_env));
         assert!(should_emit_merged_with(Backend::Codex, no_env));
         assert!(should_emit_merged_with(Backend::Opencode, no_env));
+        assert!(should_emit_merged_with(Backend::Omp, no_env));
         assert!(!should_emit_merged_with(Backend::Gemini, no_env));
         // agy は gemini-cli とは別実装 (Go) で `_recoverFromLoop` を持たないので、
         // Gemini の merged-OFF 特例は引き継がない。
         assert!(should_emit_merged_with(Backend::Agy, no_env));
     }
 
+    fn no_omp() -> crate::config::OmpOptions {
+        crate::config::OmpOptions::default()
+    }
+
     #[test]
     fn oneshot_args_per_backend() {
         // stdin 経由の backend は prompt path を渡されても無視する。
         assert_eq!(
-            oneshot_args(Backend::Claude, None).unwrap(),
+            oneshot_args(Backend::Claude, None, &no_omp()).unwrap(),
             vec!["-p", "-"]
         );
         assert_eq!(
-            oneshot_args(Backend::Gemini, None).unwrap(),
+            oneshot_args(Backend::Gemini, None, &no_omp()).unwrap(),
             vec!["-p", "-"]
         );
         assert_eq!(
-            oneshot_args(Backend::Codex, None).unwrap(),
+            oneshot_args(Backend::Codex, None, &no_omp()).unwrap(),
             vec!["exec", "-"]
         );
-        assert_eq!(oneshot_args(Backend::Opencode, None).unwrap(), vec!["run"]);
+        assert_eq!(
+            oneshot_args(Backend::Opencode, None, &no_omp()).unwrap(),
+            vec!["run"]
+        );
         // agy は stdin を読まないので `@<path>` 参照で渡す。
         assert_eq!(
-            oneshot_args(Backend::Agy, Some(Path::new("/tmp/p.md"))).unwrap(),
+            oneshot_args(Backend::Agy, Some(Path::new("/tmp/p.md")), &no_omp()).unwrap(),
             vec!["-p", "@/tmp/p.md"]
         );
+    }
+
+    #[test]
+    fn oneshot_args_omp_is_non_interactive_json_without_tools_or_session() {
+        assert_eq!(
+            oneshot_args(Backend::Omp, None, &no_omp()).unwrap(),
+            vec!["-p", "--mode=json", "--no-session", "--no-tools"]
+        );
+    }
+
+    #[test]
+    fn omp_model_and_thinking_apply_only_when_set_and_only_to_omp() {
+        use crate::config::{OmpOptions, OmpThinking};
+        let set = OmpOptions {
+            model: Some("openai/gpt-5.2".into()),
+            thinking: Some(OmpThinking::High),
+        };
+        let args = oneshot_args(Backend::Omp, None, &set).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--mode=json",
+                "--no-session",
+                "--no-tools",
+                "--model",
+                "openai/gpt-5.2",
+                "--thinking",
+                "high"
+            ]
+        );
+        // 他 backend の引数は [options.omp] の影響を受けない。
+        assert_eq!(
+            oneshot_args(Backend::Claude, None, &set).unwrap(),
+            vec!["-p", "-"]
+        );
+        // blank model は無視。
+        let blank = OmpOptions {
+            model: Some("  ".into()),
+            thinking: None,
+        };
+        assert!(omp_model_args(&blank).is_empty());
+    }
+
+    #[test]
+    fn omp_options_parse_from_toml() {
+        use crate::config::{AiBackend, Config, OmpThinking};
+        let cfg: Config = toml::from_str(
+            "[options]\nai = \"omp\"\n[options.omp]\nmodel = \"opus\"\nthinking = \"xhigh\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.options.ai, AiBackend::Omp);
+        assert_eq!(cfg.options.omp.model.as_deref(), Some("opus"));
+        assert_eq!(cfg.options.omp.thinking, Some(OmpThinking::Xhigh));
+        let bad: Config = toml::from_str(
+            "[options]\nai = \"off\"\n[options.omp]\nmodel = \"opus\"\nthinking = \"bogus\"\nunknown = true\n",
+        )
+        .unwrap();
+        assert_eq!(bad.options.ai, AiBackend::Off);
+        assert_eq!(bad.options.omp.model.as_deref(), Some("opus"));
+        assert_eq!(bad.options.omp.thinking, None);
+        let bad_model: Config =
+            toml::from_str("[options.omp]\nmodel = 42\nthinking = \"high\"\n").unwrap();
+        assert_eq!(bad_model.options.omp.model, None);
+        assert_eq!(bad_model.options.omp.thinking, Some(OmpThinking::High));
+        let default: Config = toml::from_str("[options]\n").unwrap();
+        assert_eq!(default.options.omp, crate::config::OmpOptions::default());
+    }
+
+    #[test]
+    fn omp_answer_is_last_nonempty_assistant_text() {
+        let stdout = [
+            "warning: not json",
+            r#"{"type":"session","id":"s1"}"#,
+            r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"prompt"}]}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"."}]}}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"<rvpm:explanation>ok</rvpm:explanation>"}]}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"  "}]}}"#,
+        ]
+        .join("\n");
+        let out = extract_omp_answer(&stdout).unwrap();
+        assert_eq!(
+            extract_tag(&out, "explanation").map(|s| s.trim().to_string()),
+            Some("ok".to_string())
+        );
+    }
+
+    #[test]
+    fn omp_answer_reads_agent_end_messages() {
+        let stdout = r#"{"type":"agent_end","messages":[{"role":"user","content":[{"type":"text","text":"q"}]},{"role":"assistant","content":[{"type":"text","text":"final"}]}]}"#;
+        assert_eq!(extract_omp_answer(stdout).unwrap(), "final");
+    }
+
+    #[test]
+    fn omp_answer_preserves_all_text_blocks_in_latest_message() {
+        let stdout = [
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"earlier answer"}]}}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"<rvpm:plugin_entry>url = \"owner/repo\"</rvpm:plugin_entry>\n"},{"type":"thinking","thinking":"ignore"},{"type":"text","text":"<rvpm:explanation>ok</rvpm:explanation>"}]}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":" "},{"type":"toolCall","name":"x"}]}}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            extract_omp_answer(&stdout).unwrap(),
+            "<rvpm:plugin_entry>url = \"owner/repo\"</rvpm:plugin_entry>\n<rvpm:explanation>ok</rvpm:explanation>"
+        );
+    }
+
+    #[test]
+    fn omp_answer_errors_without_assistant_text() {
+        let stdout = [
+            r#"{"type":"session","id":"s1"}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","name":"x"}]}}"#,
+        ]
+        .join("\n");
+        let err = extract_omp_answer(&stdout).unwrap_err().to_string();
+        assert!(err.contains("omp"), "{err}");
+        assert!(extract_omp_answer("").is_err());
     }
 
     #[test]
     fn oneshot_args_errors_when_file_ref_backend_has_no_path() {
         // 空参照 `-p @` を組み立てると agy は「文脈の無い prompt」として普通に
         // 応答してしまい、静かに誤動作する。loud に落ちることを固定する。
-        let err = oneshot_args(Backend::Agy, None).unwrap_err().to_string();
+        let err = oneshot_args(Backend::Agy, None, &no_omp())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("agy"), "unexpected error message: {err}");
         assert!(
-            !oneshot_args(Backend::Agy, Some(Path::new("/tmp/p.md")))
+            !oneshot_args(Backend::Agy, Some(Path::new("/tmp/p.md")), &no_omp())
                 .unwrap()
                 .contains(&"@".to_string()),
             "empty `@` reference must never be produced"
@@ -925,6 +1168,7 @@ mod tests {
             Backend::Gemini,
             Backend::Codex,
             Backend::Opencode,
+            Backend::Omp,
         ] {
             assert_eq!(prompt_delivery(b), PromptDelivery::Stdin);
         }
@@ -960,7 +1204,7 @@ mod tests {
     async fn agy_oneshot_round_trips_through_temp_file() {
         let prompt = "Reply with EXACTLY this line and nothing else, and do not \
                       edit any files:\n<rvpm:explanation>ok</rvpm:explanation>";
-        let out = invoke_oneshot(Backend::Agy, prompt)
+        let out = invoke_oneshot(Backend::Agy, prompt, &crate::config::OmpOptions::default())
             .await
             .expect("agy one-shot invocation");
         assert_eq!(

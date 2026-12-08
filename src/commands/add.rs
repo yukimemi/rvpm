@@ -221,6 +221,7 @@ pub(crate) async fn run_add(
                         &cfg_root,
                         &config_path,
                         &config_data.options.ai_language,
+                        &config_data.options.omp,
                         config_data.options.chezmoi,
                     )
                     .await

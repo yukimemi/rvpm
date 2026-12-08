@@ -78,7 +78,7 @@ concurrency = 16
 # auto_lazy = "ask"
 # Backend used to delegate `rvpm add` to an AI CLI (#93).
 #   "off" (default) — use the static scan + auto_lazy flow
-#   "claude" / "agy" / "codex" / "opencode" — spawn the corresponding CLI as a subprocess
+#   "claude" / "agy" / "codex" / "opencode" / "omp" — spawn the corresponding CLI as a subprocess
 #   "gemini" — deprecated; Gemini CLI was retired for Free / AI Pro / Ultra
 #              personal accounts on 2026-06-18 and "agy" (Antigravity CLI) is
 #              its successor. Still works with paid Google Cloud API keys.
@@ -88,6 +88,11 @@ concurrency = 16
 # Natural language used in AI output (explanation prose + chat replies). Default "en".
 # The XML tag structure itself is fixed in English (for parse stability).
 # ai_language = "ja"
+
+# [options.omp]  # applied when the effective backend is omp (including --ai omp)
+# Unset or invalid fields defer to omp itself; unknown/invalid fields warn on config load.
+# model    = "opus"   # omp --model
+# thinking = "high"   # omp --thinking (off|minimal|low|medium|high|xhigh|max|auto)
 
 [options.browse]
 # Delegate README rendering to an external command (browse TUI only).

@@ -27,7 +27,7 @@ pub enum ChatOutcome {
 /// AI mode の add 全体エントリ。
 ///
 /// 引数:
-///   - `backend`: 使う CLI (`Claude` / `Gemini` / `Codex` / `Opencode`)
+///   - `backend`: 使う CLI (`Claude` / `Gemini` / `Codex` / `Opencode` / `Omp`)
 ///   - `plugin_url`: user が `rvpm add` で渡した URL (config 書き込み時の同定用)
 ///   - `plugin_root`: clone 済みプラグインの実パス (README/doc 抽出元)
 ///   - `config_root`: per-plugin hook を書く先のルート
@@ -53,6 +53,7 @@ pub async fn run_ai_add(
     config_root: &Path,
     user_config_toml_path: &Path,
     ai_language: &str,
+    omp: &crate::config::OmpOptions,
     chezmoi_enabled: bool,
 ) -> Result<AiAddOutcome> {
     ensure_cli_installed(backend)?;
@@ -93,6 +94,7 @@ pub async fn run_ai_add(
 
     run_chat_loop(
         backend,
+        omp,
         initial_prompt,
         plugin_config_dir,
         user_config_toml_path,
@@ -119,6 +121,7 @@ pub async fn run_ai_tune(
     user_config_toml_path: &Path,
     current_entry_toml: &str,
     ai_language: &str,
+    omp: &crate::config::OmpOptions,
     chezmoi_enabled: bool,
 ) -> Result<AiAddOutcome> {
     ensure_cli_installed(backend)?;
@@ -157,6 +160,7 @@ pub async fn run_ai_tune(
 
     run_chat_loop(
         backend,
+        omp,
         initial_prompt,
         plugin_config_dir,
         user_config_toml_path,
@@ -280,6 +284,7 @@ fn read_existing_hooks(plugin_dir: &Path) -> ExistingHooks {
 #[allow(clippy::too_many_arguments)]
 async fn run_chat_loop(
     backend: Backend,
+    omp: &crate::config::OmpOptions,
     initial_prompt: String,
     plugin_config_dir: &Path,
     user_config_toml_path: &Path,
@@ -290,7 +295,7 @@ async fn run_chat_loop(
     // chat 履歴を反映して handoff に渡せるよう、最後に AI に投げた prompt を覚えておく。
     // 1 turn 目は initial_prompt そのもの、follow-up が走ったらそれで上書き。
     let mut last_prompt = initial_prompt.clone();
-    let first_response = invoke_oneshot(backend, &initial_prompt).await?;
+    let first_response = invoke_oneshot(backend, &initial_prompt, omp).await?;
     let mut proposal = parse_and_validate(&first_response)?;
     // raw response (preamble 込み) は使わない — follow-up では parsed `Proposal`
     // から compact XML を再構築して投入する (token 圧縮のため)。
@@ -349,7 +354,7 @@ async fn run_chat_loop(
                      absolute paths from the \"On-disk paths\" section above.\n\n\
                      {proposal_xml}\n"
                 );
-                run_handoff(backend, &handoff_prompt).await?;
+                run_handoff(backend, &handoff_prompt, omp).await?;
                 return Ok(AiAddOutcome {
                     outcome: ChatOutcome::HandedOff,
                     plugin_entry_toml: None,
@@ -377,7 +382,7 @@ async fn run_chat_loop(
                     "\u{1f916} Asking {} for an updated proposal...",
                     backend.label()
                 );
-                let next_response = invoke_oneshot(backend, &last_prompt).await?;
+                let next_response = invoke_oneshot(backend, &last_prompt, omp).await?;
                 proposal = parse_and_validate(&next_response)?;
             }
         }
