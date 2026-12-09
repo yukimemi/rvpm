@@ -4331,9 +4331,9 @@ dependencies = [
 
 [[package]]
 name = "teravars"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c5fa552c8b8fe664a8c46ab56dedf455852d6505a4188c594a209677a5a221a"
+checksum = "fdeaf0fe78f6f03691802e7017cb9d2d669f1d8a265cac9a963d23bf0b8e7e63"
 dependencies = [
  "dirs 6.0.0",
  "serde",
