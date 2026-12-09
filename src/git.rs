@@ -113,11 +113,12 @@ impl<'a> Repo<'a> {
     /// HEAD を読むわけではないので `head_commit()` と組み合わせて使う:
     /// `head != remote_head` なら「held back」。
     ///
-    /// 解決順 (`gix_reset_to_remote` と同じロジック):
-    /// 1. `refs/remotes/<remote>/<current_branch>`
-    /// 2. `refs/remotes/<remote>/HEAD` (detached HEAD 時の fallback)
+    /// 解決順 (`gix_reset_to_remote` と共通):
+    /// 1. 現在の branch の tracking ref (attached HEAD の場合)
+    /// 2. symbolic `refs/remotes/<remote>/HEAD`
+    /// 3. config の一意な追跡 branch (detached HEAD の場合)
     ///
-    /// どちらも解決できない場合は `None` (malformed repo、未 fetch 等)。
+    /// 解決できない場合は `None` (malformed repo、未 fetch 等)。
     /// caller は `None` を「判定不能」として扱い held-back 分類から除外する。
     pub async fn remote_head(&self) -> Result<Option<String>> {
         let dst = self.dst.to_path_buf();
@@ -411,83 +412,62 @@ fn resolve_revision_impl(dst: &Path, rev: &str) -> Result<Option<String>> {
 }
 
 /// remote tracking branch の tip を読み取る。HEAD は動かさない。
-/// tracking branch (`refs/remotes/<remote>/<branch>`) が見つからなければ
-/// `refs/remotes/<remote>/HEAD` に fallback。それも無ければ `Ok(None)`。
-///
-/// detached HEAD (rev pin による checkout) では `head_name()` が `None` に
-/// なるため、まず `.git/config` の `[branch "<name>"]` (remote がこの remote、
-/// merge が refs/heads/<name>) から「この clone が追跡している branch」を
-/// 解決して tracking ref を読む。pinned checkout 後の held-back 判定はこの
-/// 経路に依存する — `refs/remotes/<remote>/HEAD` は gix >= 0.85 で clone 時点の
-/// snapshot として **direct ref** で書かれるようになり (git の symbolic
-/// `origin/HEAD` と違い追従しない)、stale な値しか返せないため。
+/// 参照の解決エラーは held-back / cooldown 判定不能として扱う。
 fn read_remote_head(dst: &Path) -> Result<Option<String>> {
     let repo = gix::open(dst)?;
+    match remote_tip_id(&repo) {
+        Ok(id) => Ok(id.map(|id| id.to_string())),
+        Err(e) => {
+            eprintln!(
+                "Warning: failed to resolve remote tip in {}: {e}",
+                dst.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Both cooldown checks and updates must resolve the same remote tip.
+/// gix >= 0.85 clones can store origin/HEAD as a direct ref to the clone-time
+/// commit. After a lockfile checkout detaches HEAD, fall back to an unambiguous
+/// configured tracking branch; never use a direct remote HEAD snapshot.
+fn remote_tip_id(repo: &gix::Repository) -> Result<Option<gix::ObjectId>> {
     let remote_name = repo
         .find_default_remote(gix::remote::Direction::Fetch)
         .and_then(|r| r.ok())
         .and_then(|r| r.name().map(|n| n.as_bstr().to_string()))
         .unwrap_or_else(|| "origin".to_string());
-
-    // tracking ref が見つかっても peel 失敗時は `Ok(None)` に落とす (resilience:
-    // malformed ref や stale packed-refs で held-back 判定全体が止まるのを避け、
-    // 代わりにそのプラグインを「判定不能」として分類から除外する)。
-    if let Some(head_name) = repo.head_name()? {
+    let head_name = repo.head_name()?;
+    if let Some(head_name) = &head_name {
         let branch = head_name.as_bstr().to_string();
-        let tracking = branch.replace("refs/heads/", &format!("refs/remotes/{}/", remote_name));
-        if let Ok(mut tr) = repo.find_reference(&tracking)
-            && let Ok(id) = tr.peel_to_id()
-        {
-            return Ok(Some(id.detach().to_string()));
-        }
-    } else if let Some(tracked_branch) = tracked_branch_from_config(&repo, &remote_name) {
-        // detached HEAD: config の追跡 branch の tracking ref を読む。
-        // 期待される「ref が無い」(branch が削除された等) は静かに fallback へ、
-        // それ以外の運用エラー (破損した ref 等) は警告して held-back 判定を
-        // 黙って無効化しない (resilience: 警告は出すが処理は続行)。
-        let tracking = format!("refs/remotes/{}/{}", remote_name, tracked_branch);
-        match repo.try_find_reference(&tracking) {
-            Ok(Some(mut tr)) => match tr.peel_to_id() {
-                Ok(id) => return Ok(Some(id.detach().to_string())),
-                Err(e) => eprintln!(
-                    "Warning: failed to peel tracking ref {} in {}: {}",
-                    tracking,
-                    dst.display(),
-                    e
-                ),
-            },
-            Ok(None) => {}
-            Err(e) => eprintln!(
-                "Warning: failed to read tracking ref {} in {}: {}",
-                tracking,
-                dst.display(),
-                e
-            ),
+        let tracking = branch.replace("refs/heads/", &format!("refs/remotes/{remote_name}/"));
+        if let Some(mut tr) = repo.try_find_reference(&tracking)? {
+            return Ok(Some(tr.peel_to_id()?.detach()));
         }
     }
 
-    let remote_head_ref = format!("refs/remotes/{}/HEAD", remote_name);
-    if let Ok(mut r) = repo.find_reference(&remote_head_ref)
-        && let Ok(id) = r.peel_to_id()
+    let remote_head_ref = format!("refs/remotes/{remote_name}/HEAD");
+    if let Some(mut r) = repo.try_find_reference(&remote_head_ref)?
+        && matches!(r.target(), gix::refs::TargetRef::Symbolic(_))
     {
-        return Ok(Some(id.detach().to_string()));
+        return Ok(Some(r.peel_to_id()?.detach()));
+    }
+    if head_name.is_none()
+        && let Some(branch) = tracked_branch_from_config(repo, &remote_name)
+        && let Some(mut tr) =
+            repo.try_find_reference(&format!("refs/remotes/{remote_name}/{branch}"))?
+    {
+        return Ok(Some(tr.peel_to_id()?.detach()));
     }
     Ok(None)
 }
 
-/// `.git/config` から「この clone の追跡 branch」を取り出す。
-/// clone は default branch について `[branch "<name>"]` (`remote` + `merge =
-/// refs/heads/<name>`) を書く。detached HEAD (pinned) 時の held-back 判定に使う。
-/// 見つからない場合は `None` (判定不能 → 呼び出し側で `origin/HEAD` fallback)。
-///
-/// 実装は gix の config 解決に丸投げする (`branch_remote_tracking_ref_name` は
-/// `branch.<name>.remote` / `branch.<name>.merge` を key の順序や `=` 周辺の空白
-/// に依存せず解決する — 手書き INI 解析は fragile で CodeRabbit / Claude 指摘に
-/// なったため使わない)。複数 branch が同一 remote を追跡する場合は
-/// branch 名のソート順で最初のものを返す (決定的)。
+/// `.git/config` から対象 remote の一意な追跡 branch を取り出す。
+/// detached HEAD で symbolic remote HEAD がない場合に使う。
+/// 異なる追跡先が複数ある場合は `None` (判定不能)。
 fn tracked_branch_from_config(repo: &gix::Repository, remote_name: &str) -> Option<String> {
     let remote_prefix = format!("refs/remotes/{}/", remote_name);
-    repo.branch_names().into_iter().find_map(|short_name| {
+    let mut branches = repo.branch_names().into_iter().filter_map(|short_name| {
         let full_name = format!("refs/heads/{short_name}");
         let full_ref: &gix::refs::FullNameRef = full_name.as_str().try_into().ok()?;
         let tracking = repo
@@ -495,7 +475,9 @@ fn tracked_branch_from_config(repo: &gix::Repository, remote_name: &str) -> Opti
             .ok()?;
         let tracking = tracking.as_bstr().to_string();
         tracking.strip_prefix(&remote_prefix).map(str::to_string)
-    })
+    });
+    let first = branches.next()?;
+    branches.all(|branch| branch == first).then_some(first)
 }
 
 /// `rev` の committer date を読む。失敗系はすべて `Ok(None)` に丸める
@@ -1097,36 +1079,8 @@ enum DirectOrRemote {
 fn gix_reset_to_remote(dst: &Path) -> Result<()> {
     let repo = gix::open(dst)?;
 
-    // remote 名を動的に取得 (通常は "origin")
-    let remote_name = repo
-        .find_default_remote(gix::remote::Direction::Fetch)
-        .and_then(|r| r.ok())
-        .and_then(|r| r.name().map(|n| n.as_bstr().to_string()))
-        .unwrap_or_else(|| "origin".to_string());
-
-    // remote tracking branch からターゲット commit を取得
-    let target_id = {
-        let head_name = repo.head_name()?;
-        let tracking_ref = if let Some(ref name) = head_name {
-            // refs/heads/master → refs/remotes/<remote>/master
-            let branch = name.as_bstr().to_string();
-            let tracking = branch.replace("refs/heads/", &format!("refs/remotes/{}/", remote_name));
-            repo.find_reference(&tracking).ok()
-        } else {
-            None
-        };
-
-        if let Some(mut tr) = tracking_ref {
-            tr.peel_to_id()?.detach()
-        } else {
-            // フォールバック: <remote>/HEAD
-            let remote_head = format!("refs/remotes/{}/HEAD", remote_name);
-            if let Ok(mut r) = repo.find_reference(&remote_head) {
-                r.peel_to_id()?.detach()
-            } else {
-                return Ok(());
-            }
-        }
+    let Some(target_id) = remote_tip_id(&repo)? else {
+        return Ok(());
     };
 
     // ローカル branch を更新 (detached HEAD の場合は HEAD 直接更新)
@@ -1672,6 +1626,22 @@ mod tests {
             "pinned sync must keep HEAD at the requested rev"
         );
 
+        // Model gix's clone-time direct origin/HEAD deterministically, even
+        // when the Git implementation used by this test creates a symbolic ref.
+        assert!(
+            git_cmd(&dst)
+                .args([
+                    "update-ref",
+                    "--no-deref",
+                    "refs/remotes/origin/HEAD",
+                    &initial
+                ])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+
         // remote_head must return the NEW tip, signalling the held-back state.
         let rh = pinned.remote_head().await.unwrap();
         assert_eq!(
@@ -1680,6 +1650,103 @@ mod tests {
             "remote_head must report the fetched remote tip, not HEAD"
         );
         assert_ne!(rh.as_deref(), Some(initial.as_str()));
+
+        let change = repo
+            .reset_to_remote_tip()
+            .await
+            .unwrap()
+            .expect("advance detached HEAD");
+        assert_eq!(change.from.as_deref(), Some(initial.as_str()));
+        assert_eq!(change.to, new_tip);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "v2");
+
+        // Updating or syncing again must not roll the detached checkout back.
+        assert!(repo.update().await.unwrap().is_none());
+        assert!(repo.sync().await.unwrap().is_none());
+        assert_eq!(repo.head_commit().await.unwrap(), new_tip);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "v2");
+
+        // A second tracking branch must not override the symbolic remote HEAD.
+        let tracking = tracked_branch_from_config(&gix::open(&dst).unwrap(), "origin").unwrap();
+        assert!(
+            git_cmd(&src)
+                .args(["branch", "aaa", &initial])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        pinned.sync().await.unwrap();
+        assert!(
+            git_cmd(&dst)
+                .args(["branch", "--track", "aaa", "origin/aaa"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(
+            git_cmd(&dst)
+                .args([
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    &format!("refs/remotes/origin/{tracking}")
+                ])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            repo.remote_head().await.unwrap().as_deref(),
+            Some(new_tip.as_str())
+        );
+        assert_eq!(repo.update().await.unwrap().unwrap().to, new_tip);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "v2");
+
+        // Without a symbolic HEAD, multiple distinct tracking refs are ambiguous.
+        assert!(
+            git_cmd(&dst)
+                .args([
+                    "update-ref",
+                    "--no-deref",
+                    "refs/remotes/origin/HEAD",
+                    &initial
+                ])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(repo.remote_head().await.unwrap().is_none());
+        assert!(repo.reset_to_remote_tip().await.unwrap().is_none());
+        assert_eq!(repo.head_commit().await.unwrap(), new_tip);
+        assert!(
+            git_cmd(&dst)
+                .args(["branch", "-D", "aaa"])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+
+        // If the tracking ref disappears, a lone stale snapshot is not a tip.
+        assert!(
+            git_cmd(&dst)
+                .args([
+                    "update-ref",
+                    "-d",
+                    &format!("refs/remotes/origin/{tracking}")
+                ])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert!(repo.remote_head().await.unwrap().is_none());
+        assert!(repo.reset_to_remote_tip().await.unwrap().is_none());
+        assert_eq!(repo.head_commit().await.unwrap(), new_tip);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "v2");
     }
 
     #[tokio::test]
@@ -3378,19 +3445,13 @@ mod tests {
     }
 
     #[test]
-    fn tracked_branch_from_config_picks_deterministic_first_section() {
-        // 複数 branch が同一 remote を追跡していても、branch 名ソート順で
-        // 最初の1つに決まる (ファイル順・key 順に依存しない)。
+    fn tracked_branch_from_config_rejects_ambiguous_targets() {
         let root = config_repo(
             "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n\
              [branch \"dev\"]\n\tremote = origin\n\tmerge = refs/heads/dev\n",
         );
         let repo = gix::open(root.path().join("dst")).unwrap();
-        assert_eq!(
-            tracked_branch_from_config(&repo, "origin").as_deref(),
-            Some("dev"),
-            "one deterministic origin-tracking branch is selected",
-        );
+        assert_eq!(tracked_branch_from_config(&repo, "origin"), None);
     }
 
     #[test]
