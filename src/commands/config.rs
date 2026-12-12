@@ -35,16 +35,26 @@ pub(crate) async fn run_config_fmt(check: bool) -> Result<()> {
     let (formatted, managed) = format_config_source(&original)
         .with_context(|| format!("Cannot format {}", config_path.display()))?;
     let target = chezmoi::write_path(managed, &config_path).await;
-    let source;
-    let formatted = if target == config_path {
-        formatted
-    } else {
-        source = std::fs::read_to_string(&target)
+    finish_config_fmt(&config_path, &target, &original, formatted, check).await
+}
+
+async fn finish_config_fmt(
+    config_path: &Path,
+    target: &Path,
+    original: &str,
+    formatted: Cow<'_, str>,
+    check: bool,
+) -> Result<()> {
+    if target != config_path {
+        let source = std::fs::read_to_string(target)
             .with_context(|| format!("Reading {}", target.display()))?;
-        format_config_source(&source)
-            .with_context(|| format!("Cannot format {}", target.display()))?
-            .0
-    };
+        anyhow::ensure!(
+            source == original,
+            "{} differs from its chezmoi source ({}); reconcile the files before formatting",
+            config_path.display(),
+            target.display()
+        );
+    }
     let Cow::Owned(output) = formatted else {
         return Ok(());
     };
@@ -53,8 +63,8 @@ pub(crate) async fn run_config_fmt(check: bool) -> Result<()> {
         "{} needs formatting (run rvpm config fmt)",
         target.display()
     );
-    std::fs::write(&target, output).with_context(|| format!("Writing {}", target.display()))?;
-    chezmoi::apply(&target, &config_path).await;
+    std::fs::write(target, output).with_context(|| format!("Writing {}", target.display()))?;
+    chezmoi::apply(target, config_path).await;
     println!("Formatted {}", target.display());
     Ok(())
 }
@@ -90,7 +100,7 @@ fn field_order(key: &str) -> usize {
 }
 
 fn format_config_source(input: &str) -> Result<(Cow<'_, str>, bool)> {
-    let (projected, protected) = project_config(input)?;
+    let (projected, protected, opaque_from) = project_config(input)?;
     let (sanitized, _) = sanitize_tera_raw(&projected);
     let doc = Document::parse(sanitized.as_str()).context("Invalid TOML outside Tera blocks")?;
     let managed = doc
@@ -118,6 +128,9 @@ fn format_config_source(input: &str) -> Result<(Cow<'_, str>, bool)> {
         let Some(header) = plugin.span().map(|span| line_of(span.start)) else {
             continue;
         };
+        if opaque_from.is_some_and(|line| header >= line) {
+            break;
+        }
         if protected.contains(&header)
             || plugin
                 .iter()
@@ -186,7 +199,8 @@ struct TomlBoundary {
 }
 
 impl TomlBoundary {
-    fn scan(&mut self, mut line: &[u8]) -> Result<()> {
+    fn scan(&mut self, mut line: &[u8]) -> Result<bool> {
+        let mut has_substitution = false;
         while let Some((&c, rest)) = line.split_first() {
             line = rest;
             if self.quote.is_none() && c == b'#' {
@@ -202,6 +216,7 @@ impl TomlBoundary {
                     "Tera whitespace control can join TOML lines"
                 );
                 line = &line[end + 2..];
+                has_substitution = true;
                 continue;
             }
             anyhow::ensure!(
@@ -236,7 +251,7 @@ impl TomlBoundary {
             !matches!(self.quote, Some((_, false))),
             "unterminated TOML string"
         );
-        Ok(())
+        Ok(has_substitution)
     }
 }
 
@@ -249,9 +264,10 @@ struct Branch {
 // Blank opaque branches for the TOML parser, retaining the original line numbers.
 // A branch must return to its starting lexical context; otherwise projected
 // table headers could actually be inside a string or array.
-fn project_config(input: &str) -> Result<(String, HashSet<usize>)> {
+fn project_config(input: &str) -> Result<(String, HashSet<usize>, Option<usize>)> {
     let mut projected = String::with_capacity(input.len());
     let mut protected = HashSet::new();
+    let mut opaque_from = None;
     let mut branches: Vec<Branch> = Vec::new();
     let mut boundary = TomlBoundary::default();
     let mut after_table = false;
@@ -334,7 +350,11 @@ fn project_config(input: &str) -> Result<(String, HashSet<usize>)> {
                     }
                 }
             }
-            boundary.scan(line.as_bytes())?;
+            if boundary.scan(line.as_bytes())? && opaque_from.is_none() {
+                // An expansion can emit a new table or open a multiline value.
+                // Even literal headers later in the source may no longer be headers.
+                opaque_from = Some(header.unwrap_or(index));
+            }
             Ok(branches.is_empty())
         };
         if project_line().with_context(|| format!("Line {}", index + 1))? {
@@ -344,7 +364,7 @@ fn project_config(input: &str) -> Result<(String, HashSet<usize>)> {
         }
     }
     anyhow::ensure!(branches.is_empty(), "unclosed Tera if block");
-    Ok((projected, protected))
+    Ok((projected, protected, opaque_from))
 }
 
 #[cfg(test)]
@@ -356,6 +376,54 @@ mod tests {
     }
 
     #[test]
+    fn config_fmt_preserves_template_generated_plugin_boundaries() {
+        let before = "[[plugins]]\nlazy = true\nurl = 'owner/before'\n";
+        let after = "[[plugins]]\nurl = 'owner/before'\nlazy = true\n";
+        let dynamic = "[[plugins]]\nlazy = {{ env.RVPM_EXTRA }}\nurl = 'owner/second'\n";
+        let tail = "[[plugins]]\nlazy = true\nurl = 'owner/after'\n";
+        let input = format!("[options]\n{before}{dynamic}{tail}");
+        let formatted = format_config(&input).unwrap();
+
+        let mut context = teravars::Context::new();
+        context.insert(
+            "env",
+            &serde_json::json!({"RVPM_EXTRA": "true\nurl = 'owner/first'\n[[plugins]]"}),
+        );
+        let rendered = teravars::Engine::new_minimal()
+            .render_toml(&formatted, &context)
+            .unwrap();
+        let config: crate::config::Config = toml::from_str(&rendered).unwrap();
+        assert_eq!(config.plugins[1].url, "owner/first");
+        assert_eq!(config.plugins[2].url, "owner/second");
+        assert_eq!(formatted, format!("[options]\n{after}{dynamic}{tail}"));
+    }
+
+    #[tokio::test]
+    async fn config_fmt_refuses_to_overwrite_drifted_chezmoi_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let source_path = dir.path().join("source.toml");
+        let source = "[options]\nchezmoi = true\n[[plugins]]\nlazy = true\nurl = 'owner/base'\n";
+        let original = format!("{source}[[plugins]]\nurl = 'owner/local'\n");
+        std::fs::write(&config_path, &original).unwrap();
+        std::fs::write(&source_path, source).unwrap();
+
+        for check in [true, false] {
+            let formatted = format_config(&original).unwrap();
+            let error = finish_config_fmt(&config_path, &source_path, &original, formatted, check)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("differs from its chezmoi source")
+            );
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&source_path).unwrap(), source);
+        }
+    }
+
+    #[test]
     fn config_fmt_keeps_plugin_order_comments_and_raw_values() {
         let input = "\
 # file header
@@ -364,7 +432,7 @@ auto_helptags = false
 
 [[plugins]]
 # Lazy triggers
-on_event = {{ vars.events }} # inline
+on_event = 'VimEnter' # inline with {{ vars.events }} example
 # Plugin source
 url = 'owner/z'
 setup = { nested = { n = 1 } }
@@ -382,7 +450,7 @@ auto_helptags = false
 # Plugin source
 url = 'owner/z'
 # Lazy triggers
-on_event = {{ vars.events }} # inline
+on_event = 'VimEnter' # inline with {{ vars.events }} example
 setup = { nested = { n = 1 } }
 
 [[plugins]]
