@@ -8,6 +8,7 @@
 //! `.tmpl` (chezmoi テンプレート) は非対応。rvpm 自身が Tera テンプレートを
 //! 持っているため chezmoi のテンプレート機能は不要。
 
+use anyhow::Context;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -100,6 +101,47 @@ async fn chezmoi_source_path(target: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Resolve only an existing, plain source for the formatter. Do not guess a
+/// path from a managed ancestor or fall back to the destination.
+pub(crate) async fn existing_source_path(target: &Path) -> anyhow::Result<PathBuf> {
+    query_existing_source_path(target, tokio::process::Command::new("chezmoi"))
+        .await
+        .with_context(|| format!("Cannot resolve chezmoi source for {}", target.display()))
+}
+
+async fn query_existing_source_path(
+    target: &Path,
+    mut command: tokio::process::Command,
+) -> anyhow::Result<PathBuf> {
+    let output = tokio::time::timeout(
+        CHEZMOI_TIMEOUT,
+        command
+            .arg("source-path")
+            .arg(target)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("chezmoi source-path timed out")?
+    .context("Could not run chezmoi source-path")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "chezmoi source-path failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let source = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+    anyhow::ensure!(
+        source.is_absolute() && !is_tmpl(&source),
+        "chezmoi source-path did not return an absolute path to a plain source"
+    );
+    anyhow::ensure!(
+        source.canonicalize()? != target.canonicalize()?,
+        "chezmoi source resolves to the destination itself"
+    );
+    Ok(source)
 }
 
 /// `chezmoi --version` で chezmoi が PATH 上に存在し起動可能か確認する。
@@ -283,6 +325,46 @@ pub async fn delete_routed(enabled: bool, target: &Path) -> std::io::Result<()> 
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn existing_source_path_errors_when_chezmoi_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = tokio::process::Command::new(dir.path().join("missing-chezmoi"));
+        let error = query_existing_source_path(&dir.path().join("config.toml"), command)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Could not run chezmoi source-path")
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_source_path_errors_when_chezmoi_times_out() {
+        #[cfg(windows)]
+        let command = {
+            let mut command = tokio::process::Command::new("powershell");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 20; #",
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let mut command = tokio::process::Command::new("sh");
+            command.args(["-c", "exec sleep 20"]);
+            command
+        };
+
+        let error = query_existing_source_path(Path::new("config.toml"), command)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("chezmoi source-path timed out"));
+    }
 
     /// HashMap を借用するシンプルな async probe。`resolve_source_path` の
     /// `FnMut(PathBuf) -> Future` 制約を満たす。

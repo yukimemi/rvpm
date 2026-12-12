@@ -1,6 +1,8 @@
 use super::*;
+use crate::config::{extract_vars_section, render_config};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::Write;
 use toml_edit::Document;
 
 /// `rvpm config` — config.toml を $EDITOR で直接開く。
@@ -29,13 +31,50 @@ pub(crate) async fn run_config() -> Result<bool> {
 }
 
 pub(crate) async fn run_config_fmt(check: bool) -> Result<()> {
-    let config_path = rvpm_config_path();
-    let original = std::fs::read_to_string(&config_path)
+    format_config_file(&rvpm_config_path(), check, chezmoi::existing_source_path).await
+}
+
+async fn format_config_file(
+    config_path: &Path,
+    check: bool,
+    resolve_source: impl AsyncFnOnce(&Path) -> Result<PathBuf>,
+) -> Result<()> {
+    let original = std::fs::read_to_string(config_path)
         .with_context(|| format!("Reading {}", config_path.display()))?;
-    let (formatted, managed) = format_config_source(&original)
+    let (formatted, projected) = format_config_source(&original)
         .with_context(|| format!("Cannot format {}", config_path.display()))?;
-    let target = chezmoi::write_path(managed, &config_path).await;
-    finish_config_fmt(&config_path, &target, &original, formatted, check)
+    let managed = config_fmt_managed(&original, projected).with_context(|| {
+        format!(
+            "Cannot determine options.chezmoi in {}",
+            config_path.display()
+        )
+    })?;
+    let source;
+    let target = if managed {
+        source = resolve_source(config_path).await?;
+        &source
+    } else {
+        config_path
+    };
+    finish_config_fmt(config_path, target, &original, formatted, check)
+}
+
+fn config_fmt_managed(input: &str, projected: Document<String>) -> Result<bool> {
+    let doc = if ["{%", "{{", "{#"]
+        .into_iter()
+        .any(|marker| input.contains(marker))
+    {
+        Document::parse(render_config(input)?).context("Invalid TOML after Tera rendering")?
+    } else {
+        projected
+    };
+    match doc
+        .get("options")
+        .and_then(|options| options.get("chezmoi"))
+    {
+        Some(value) => value.as_bool().context("options.chezmoi must be a boolean"),
+        None => Ok(false),
+    }
 }
 
 fn finish_config_fmt(
@@ -70,11 +109,25 @@ fn finish_config_fmt(
         "{} needs formatting (run rvpm config fmt)",
         target.display()
     );
-    std::fs::write(target, output).with_context(|| format!("Writing {}", target.display()))?;
+    replace_config(target, output.as_bytes())
+        .with_context(|| format!("Writing {}", target.display()))?;
     println!("Formatted {}", target.display());
     if target != config_path {
         println!("Run `chezmoi apply` to apply the formatted source.");
     }
+    Ok(())
+}
+
+fn replace_config(target: &Path, output: &[u8]) -> std::io::Result<()> {
+    // Resolve symlinks so replacing the file leaves the link itself intact.
+    let target = target.canonicalize()?;
+    let permissions = std::fs::metadata(&target)?.permissions();
+    let parent = target.parent().expect("config file has a parent");
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(output)?;
+    tmp.as_file().set_permissions(permissions)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -108,17 +161,12 @@ fn field_order(key: &str) -> usize {
         .unwrap_or(ORDER.len())
 }
 
-fn format_config_source(input: &str) -> Result<(Cow<'_, str>, bool)> {
+fn format_config_source(input: &str) -> Result<(Cow<'_, str>, Document<String>)> {
     let (projected, protected, opaque_from) = project_config(input)?;
     let (sanitized, _) = sanitize_tera_raw(&projected);
-    let doc = Document::parse(sanitized.as_str()).context("Invalid TOML outside Tera blocks")?;
-    let managed = doc
-        .get("options")
-        .and_then(|o| o.get("chezmoi"))
-        .and_then(Item::as_bool)
-        .unwrap_or(false);
+    let doc = Document::parse(sanitized).context("Invalid TOML outside Tera blocks")?;
     let Some(plugins) = doc.get("plugins").and_then(Item::as_array_of_tables) else {
-        return Ok((Cow::Borrowed(input), managed));
+        return Ok((Cow::Borrowed(input), doc));
     };
     let starts = |text: &str| {
         std::iter::once(0)
@@ -126,7 +174,7 @@ fn format_config_source(input: &str) -> Result<(Cow<'_, str>, bool)> {
             .collect::<Vec<_>>()
     };
     let raw_lines = starts(input);
-    let parsed_lines = starts(&sanitized);
+    let parsed_lines = starts(doc.raw());
     anyhow::ensure!(
         raw_lines.len() == parsed_lines.len(),
         "cannot locate multiline Tera substitutions safely"
@@ -187,7 +235,7 @@ fn format_config_source(input: &str) -> Result<(Cow<'_, str>, bool)> {
         );
     }
     if edits.is_empty() {
-        return Ok((Cow::Borrowed(input), managed));
+        return Ok((Cow::Borrowed(input), doc));
     }
     let mut output = String::with_capacity(input.len());
     let mut last = 0;
@@ -198,7 +246,13 @@ fn format_config_source(input: &str) -> Result<(Cow<'_, str>, bool)> {
         last = slot.end;
     }
     output.push_str(&input[last..]);
-    Ok((Cow::Owned(output), managed))
+    // The runtime extracts [vars] before parsing TOML, so even a header in a
+    // multiline value can affect what it extracts when fields change order.
+    anyhow::ensure!(
+        extract_vars_section(input) == extract_vars_section(&output),
+        "reordering fields would change the [vars] section read by the config loader"
+    );
+    Ok((Cow::Owned(output), doc))
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -397,6 +451,108 @@ mod tests {
 
     fn format_config(input: &str) -> Result<Cow<'_, str>> {
         Ok(format_config_source(input)?.0)
+    }
+
+    #[test]
+    fn config_fmt_does_not_change_the_runtime_vars_section() {
+        let original = "\
+[options]
+[[plugins]]
+url = 'owner/test'
+setup = '''
+[vars]
+[[plugins]]
+'''
+build = '''
+[vars]
+not TOML
+[[plugins]]
+'''
+";
+        parse_config(original).unwrap();
+        let error = format_config_source(original).unwrap_err();
+        assert!(error.to_string().contains("[vars]"));
+    }
+
+    #[tokio::test]
+    async fn config_fmt_routes_conditional_chezmoi_and_refuses_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("config.toml");
+        let source = dir.path().join("source.toml");
+        let original = "\
+[options]
+{% if true %}
+chezmoi = true
+{% endif %}
+[[plugins]]
+lazy = true
+url = 'owner/test'
+";
+        let drifted = original.replace("owner/test", "owner/other");
+        std::fs::write(&destination, original).unwrap();
+        std::fs::write(&source, &drifted).unwrap();
+
+        for check in [true, false] {
+            let error = format_config_file(&destination, check, async |_| Ok(source.clone()))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("differs from its chezmoi source")
+            );
+            assert_eq!(std::fs::read_to_string(&destination).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), drifted);
+        }
+        std::fs::write(&source, original).unwrap();
+        format_config_file(&destination, false, async |_| Ok(source.clone()))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), original);
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            original.replace(
+                "lazy = true\nurl = 'owner/test'",
+                "url = 'owner/test'\nlazy = true"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn config_fmt_does_not_write_if_managed_source_cannot_be_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("config.toml");
+        let original = "[options]\nchezmoi = true\n[[plugins]]\nlazy = true\nurl = 'owner/test'\n";
+        std::fs::write(&destination, original).unwrap();
+
+        let error = format_config_file(&destination, false, async |_| {
+            anyhow::bail!("cannot resolve source")
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot resolve source"));
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn config_fmt_preserves_original_when_atomic_replace_is_blocked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        let original = "[[plugins]]\nlazy = true\nurl = 'owner/test'\n";
+        std::fs::write(&target, original).unwrap();
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x3) // Allow reading and writing, but not replacing the file.
+            .open(&target)
+            .unwrap();
+        let formatted = format_config(original).unwrap();
+
+        assert!(finish_config_fmt(&target, &target, original, formatted, false).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

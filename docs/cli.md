@@ -27,8 +27,13 @@ behavior and per-command edge cases.
 | `log [query] [--last N] [--full] [--diff]` | `run_log()` | Display the change history (`<cache_root>/update_log.json`) recorded during `sync` / `update` / `add`. `[query]` partially matches plugin names; `--last N` (default 1, max 20) shows the last N runs; `--diff` embeds README / CHANGELOG / doc/ patches; `--full` is reserved for future body display. Conventional Commits' `<type>!:` / `BREAKING CHANGE:` footers are highlighted with a `⚠ BREAKING` prefix. |
 | `completion <SHELL>` | `run_completion()` | Print a shell completion script to stdout (#114). `SHELL` is one of `bash` / `zsh` / `fish` / `powershell` / `elvish` (clap_complete's supported set). Output is generated at runtime from the live `Cli` definition so new subcommands and flags are picked up automatically. Pipe into the appropriate location for the shell — see `rvpm completion --help` for example install paths. The Neovim-side completion lives separately in `rvpm.nvim` (`lua/rvpm/command.lua`) and is hand-maintained per the contributor checklist below. |
 
-For chezmoi-managed files, `config fmt` edits the source only. Run
-`chezmoi apply` separately to update the destination without forcing it.
+`config fmt` refuses to reorder fields if doing so would change the `[vars]`
+section read by the config loader, even if the result would still be valid TOML.
+
+If `options.chezmoi` is true after Tera rendering, `config fmt` requires an
+existing plain chezmoi source and edits only that source. If the lookup fails,
+neither file is changed. Run `chezmoi apply` separately to update the destination
+without forcing it.
 
 **Removed commands:**
 - `status` → folded into `list --no-tui` (plain text output is feature-equivalent).
