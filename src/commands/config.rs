@@ -35,10 +35,10 @@ pub(crate) async fn run_config_fmt(check: bool) -> Result<()> {
     let (formatted, managed) = format_config_source(&original)
         .with_context(|| format!("Cannot format {}", config_path.display()))?;
     let target = chezmoi::write_path(managed, &config_path).await;
-    finish_config_fmt(&config_path, &target, &original, formatted, check).await
+    finish_config_fmt(&config_path, &target, &original, formatted, check)
 }
 
-async fn finish_config_fmt(
+fn finish_config_fmt(
     config_path: &Path,
     target: &Path,
     original: &str,
@@ -71,8 +71,10 @@ async fn finish_config_fmt(
         target.display()
     );
     std::fs::write(target, output).with_context(|| format!("Writing {}", target.display()))?;
-    chezmoi::apply(target, config_path).await;
     println!("Formatted {}", target.display());
+    if target != config_path {
+        println!("Run `chezmoi apply` to apply the formatted source.");
+    }
     Ok(())
 }
 
@@ -378,6 +380,21 @@ fn project_config(input: &str) -> Result<(String, HashSet<usize>, Option<usize>)
 mod tests {
     use super::*;
 
+    #[test]
+    fn config_fmt_writes_managed_source_without_applying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("destination.toml");
+        let source = dir.path().join("source.toml");
+        let original = "[[plugins]]\nlazy = true\nurl = 'owner/test'\n";
+        let expected = "[[plugins]]\nurl = 'owner/test'\nlazy = true\n";
+        std::fs::write(&destination, original).unwrap();
+        std::fs::write(&source, original).unwrap();
+        let (formatted, _) = format_config_source(original).unwrap();
+        finish_config_fmt(&destination, &source, original, formatted, false).unwrap();
+        assert_eq!(std::fs::read_to_string(destination).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(source).unwrap(), expected);
+    }
+
     fn format_config(input: &str) -> Result<Cow<'_, str>> {
         Ok(format_config_source(input)?.0)
     }
@@ -418,7 +435,6 @@ mod tests {
         for check in [true, false] {
             let formatted = format_config(&original).unwrap();
             let error = finish_config_fmt(&config_path, &source_path, &original, formatted, check)
-                .await
                 .unwrap_err();
             assert!(
                 error
@@ -448,7 +464,6 @@ mod tests {
             std::fs::write(&config_path, &edited).unwrap();
 
             let error = finish_config_fmt(&config_path, &source_path, &original, formatted, check)
-                .await
                 .unwrap_err();
             assert!(error.to_string().contains("changed while resolving"));
             assert_eq!(std::fs::read_to_string(&config_path).unwrap(), edited);
