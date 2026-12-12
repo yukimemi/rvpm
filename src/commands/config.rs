@@ -357,6 +357,95 @@ impl TomlBoundary {
     }
 }
 
+fn fixed_toml_vars(input: &str) -> HashSet<String> {
+    let Some(serde_json::Value::Object(vars)) =
+        toml::from_str::<serde_json::Value>(&extract_vars_section(input))
+            .ok()
+            .and_then(|mut root| root.as_object_mut()?.remove("vars"))
+    else {
+        return HashSet::new();
+    };
+
+    // The loader renders the entire serialized vars object before resolving
+    // lookups. A template anywhere in that object can change keys or values.
+    let Ok(json) = serde_json::to_string(&vars) else {
+        return HashSet::new();
+    };
+    if ["{{", "{%", "{#"].iter().any(|tag| json.contains(tag)) {
+        return HashSet::new();
+    }
+
+    vars.into_iter()
+        .filter_map(|(key, value)| {
+            let fragment = match &value {
+                serde_json::Value::String(text) => Cow::Borrowed(text.as_str()),
+                serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                    Cow::Owned(value.to_string())
+                }
+                _ => return None,
+            };
+            let fragment = fragment.trim_matches([' ', '\t']);
+            if fragment.contains(['\r', '\n']) {
+                return None;
+            }
+
+            // Require one complete value, not a statement or even a trailing
+            // comment that would change the syntax around the substitution.
+            let assignment = format!("v = {fragment}");
+            let doc = Document::parse(assignment.as_str()).ok()?;
+            (doc.get("v")?.span()? == (4..assignment.len())).then_some(key)
+        })
+        .collect()
+}
+
+fn is_safe_template_assignment(line: &str, fixed: &HashSet<String>) -> bool {
+    let bare = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let Some((key, rhs)) = line.split_once('=') else {
+        return false;
+    };
+    if !bare(key.trim_end()) {
+        return false;
+    }
+    let rhs = rhs.trim_start();
+    let (rhs, quote) = match rhs.as_bytes().first() {
+        Some(&quote @ (b'\'' | b'"')) => (&rhs[1..], Some(char::from(quote))),
+        _ => (rhs, None),
+    };
+    let Some((expr, suffix)) = rhs.strip_prefix("{{").and_then(|s| s.split_once("}}")) else {
+        return false;
+    };
+    let suffix = match quote {
+        Some(quote) => match suffix.strip_prefix(quote) {
+            Some(rest) => rest,
+            None => return false,
+        },
+        None => suffix,
+    }
+    .trim_start();
+    if !suffix.is_empty() && !suffix.starts_with('#') {
+        return false;
+    }
+
+    let expr = expr.trim();
+    // These predicates can only emit a TOML boolean or its quoted spelling.
+    if matches!(
+        expr,
+        "is_windows()" | "is_linux()" | "is_mac()" | "is_windows"
+    ) {
+        return true;
+    }
+    quote.is_none()
+        && expr.strip_prefix("vars.").is_some_and(|var| {
+            var.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && fixed.contains(var)
+        })
+}
+
 struct Branch {
     boundary: TomlBoundary,
     after_table: bool,
@@ -367,6 +456,7 @@ struct Branch {
 // A branch must return to its starting lexical context; otherwise projected
 // table headers could actually be inside a string or array.
 fn project_config(input: &str) -> Result<(String, HashSet<usize>, Option<usize>)> {
+    let fixed_vars = fixed_toml_vars(input);
     let mut projected = String::with_capacity(input.len());
     let mut protected = HashSet::new();
     let mut opaque_from = None;
@@ -429,10 +519,8 @@ fn project_config(input: &str) -> Result<(String, HashSet<usize>, Option<usize>)
                 }
                 return Ok(false);
             }
-            if boundary == TomlBoundary::default()
-                && !trimmed.is_empty()
-                && !trimmed.starts_with('#')
-            {
+            let starts_outside_value = boundary == TomlBoundary::default();
+            if starts_outside_value && !trimmed.is_empty() && !trimmed.starts_with('#') {
                 if branches.is_empty() {
                     if trimmed.starts_with('[') {
                         header = Some(index);
@@ -452,7 +540,10 @@ fn project_config(input: &str) -> Result<(String, HashSet<usize>, Option<usize>)
                     }
                 }
             }
-            if boundary.scan(line.as_bytes())? && opaque_from.is_none() {
+            if boundary.scan(line.as_bytes())?
+                && opaque_from.is_none()
+                && !(starts_outside_value && is_safe_template_assignment(trimmed, &fixed_vars))
+            {
                 // An expansion can emit a new table or open a multiline value.
                 // Even literal headers later in the source may no longer be headers.
                 opaque_from = Some(header.unwrap_or(index));
@@ -625,6 +716,87 @@ url = 'owner/test'
         assert!(finish_config_fmt(&target, &target, original, formatted, false).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn config_fmt_sorts_platform_predicates_without_evaluating_them() {
+        for predicate in ["is_windows()", "is_linux()", "is_mac()", "is_windows"] {
+            let input = format!(
+                "[options]\n[[plugins]]\nwhen = \"{{{{ {predicate} }}}}\" # keep\nurl = 'owner/os'\n"
+            );
+            let expected = format!(
+                "[options]\n[[plugins]]\nurl = 'owner/os'\nwhen = \"{{{{ {predicate} }}}}\" # keep\n"
+            );
+            assert_eq!(format_config(&input).unwrap(), expected);
+        }
+        let input = "[options]\n[[plugins]]\nlazy = {{ is_windows() }}\nurl = 'owner/os'\n";
+        assert_eq!(
+            format_config(input).unwrap(),
+            "[options]\n[[plugins]]\nurl = 'owner/os'\nlazy = {{ is_windows() }}\n"
+        );
+    }
+
+    #[test]
+    fn config_fmt_keeps_unproven_function_expansions_opaque() {
+        for expression in [
+            "env(name='HOME')",
+            "is_windows() | safe",
+            "is_windows(x=true)",
+        ] {
+            let input =
+                format!("[[plugins]]\nname = \"{{{{ {expression} }}}}\"\nurl = 'owner/os'\n");
+            assert_eq!(format_config(&input).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn config_fmt_sorts_fixed_vars_values_and_following_plugins() {
+        let input = "\
+[vars]
+events = '[\"CursorHold\", \"CursorHoldI\"]'
+
+[options]
+
+[[plugins]]
+on_event = {{ vars.events }} # keep the expression
+url = 'owner/first'
+
+[[plugins]]
+lazy = true
+url = 'owner/second'
+";
+        let expected = input
+            .replace(
+                "on_event = {{ vars.events }} # keep the expression\nurl = 'owner/first'",
+                "url = 'owner/first'\non_event = {{ vars.events }} # keep the expression",
+            )
+            .replace(
+                "lazy = true\nurl = 'owner/second'",
+                "url = 'owner/second'\nlazy = true",
+            );
+        assert_eq!(format_config(input).unwrap(), expected);
+        assert_eq!(
+            crate::config::parse_config(input).unwrap().plugins[0].on_event,
+            crate::config::parse_config(&expected).unwrap().plugins[0].on_event
+        );
+    }
+
+    #[test]
+    fn config_fmt_does_not_trust_vars_that_can_change_toml_structure() {
+        for (value, assignment) in [
+            (r#""true\nextra = true""#, "lazy = {{ vars.flag }}"),
+            (r#"'true # comment'"#, "lazy = {{ vars.flag }}"),
+            (r#"'{{ is_windows }}'"#, "lazy = {{ vars.flag }}"),
+            ("true", "lazy = {{ vars.flag | safe }}"),
+            ("true", "name = '{{ vars.flag }}'"),
+            ("true", "on_event = [{{ vars.flag }}]"),
+            ("true", "lazy = {{ vars.missing }}"),
+        ] {
+            let input = format!(
+                "[vars]\nflag = {value}\n\n[[plugins]]\n{assignment}\nurl = 'owner/skip'\n\n[[plugins]]\nlazy = true\nurl = 'owner/later'\n"
+            );
+            assert_eq!(format_config(&input).unwrap(), input, "{assignment}");
+        }
     }
 
     #[test]

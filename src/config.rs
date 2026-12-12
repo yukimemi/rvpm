@@ -808,10 +808,9 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     let mut vars_value = vars_parsed
         .vars
         .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-    // `is_windows` / `env` are exposed as context *values* (not functions), so a
-    // bare engine with no helpers registered is all rvpm needs. Reused across
-    // the resolution loop and the final whole-config render below.
-    let mut engine = Engine::new_minimal();
+    // Keep the legacy `is_windows` and `env` values alongside teravars'
+    // standard functions in both the vars pass and the whole-config pass.
+    let mut engine = Engine::new();
     let mut converged = false;
     for _ in 0..MAX_VARS_RESOLVE_ITERATIONS {
         let mut ctx = Context::new();
@@ -2011,6 +2010,23 @@ dst = "{{ vars.full }}/repo"
 "#;
         let config = parse_config(toml).unwrap();
         assert_eq!(config.plugins[0].dst, Some("/tmp/plugins/repo".to_string()));
+    }
+
+    #[test]
+    fn test_tera_os_helpers_render_with_legacy_flag() {
+        let rendered = render_config(
+            "[options]\nwindows = {{ is_windows() }}\nlinux = {{ is_linux() }}\nmac = {{ is_mac() }}\nlegacy = {{ is_windows }}\n",
+        )
+        .unwrap();
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        for (key, expected) in [
+            ("windows", cfg!(windows)),
+            ("linux", cfg!(target_os = "linux")),
+            ("mac", cfg!(target_os = "macos")),
+            ("legacy", cfg!(windows)),
+        ] {
+            assert_eq!(parsed["options"][key].as_bool(), Some(expected));
+        }
     }
 
     #[test]

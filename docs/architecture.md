@@ -409,7 +409,7 @@ redraw — its spinner and elapsed-time display are time-driven.
 
 ## TOML config templating
 
-`parse_config()` parses in two passes: first extract the vars section only → register `vars`, `env`, `is_windows` into a Tera context → render the entire TOML string → final parse. This makes `{{ vars.base }}` and `{{ env.HOME }}` usable inside the config file.
+`parse_config()` extracts and resolves `[vars]` before rendering the whole TOML file. Both passes support teravars' standard helpers, including `is_windows()`, `is_linux()`, and `is_mac()`. For example, use `when = "{{ is_windows() }}"` on a Windows-only plugin. The existing `{{ vars.base }}`, `{{ env.HOME }}`, and `{{ is_windows }}` expressions still work.
 
 `add` / `set` / `remove` / `tune` instead parse the raw file with `toml_edit::DocumentMut` (to preserve user formatting/comments across structural edits) rather than going through `parse_config()`'s Tera pass — so a bare, unquoted `{{ ... }}` value elsewhere in the file (not wrapped in quotes) used to be a raw TOML parse error there even though `sync`/`update`/`generate` rendered it fine. `src/tera_raw.rs::sanitize_tera_raw` swaps every such span for a quoted placeholder before the `toml_edit` parse, and `TeraRawGuard::restore` swaps it back in the serialized output before writing to disk, so untouched templated lines round-trip byte-for-byte.
 
