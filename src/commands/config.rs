@@ -55,6 +55,13 @@ async fn finish_config_fmt(
             target.display()
         );
     }
+    let current = std::fs::read(config_path)
+        .with_context(|| format!("Re-reading {}", config_path.display()))?;
+    anyhow::ensure!(
+        current == original.as_bytes(),
+        "{} changed while resolving the formatting target; retry with the current file",
+        config_path.display()
+    );
     let Cow::Owned(output) = formatted else {
         return Ok(());
     };
@@ -419,6 +426,32 @@ mod tests {
                     .contains("differs from its chezmoi source")
             );
             assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&source_path).unwrap(), source);
+        }
+    }
+
+    #[tokio::test]
+    async fn config_fmt_preserves_edits_saved_during_chezmoi_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let source_path = dir.path().join("source.toml");
+        let source = "[options]\nchezmoi = true\n[[plugins]]\nlazy = true\nurl = 'owner/base'\n";
+        std::fs::write(&source_path, source).unwrap();
+
+        for check in [true, false] {
+            std::fs::write(&config_path, source).unwrap();
+            let original = std::fs::read_to_string(&config_path).unwrap();
+            let formatted = format_config(&original).unwrap();
+
+            // Save an edit after the initial read but before source-path lookup returns.
+            let edited = format!("{source}[[plugins]]\nurl = 'owner/local'\n");
+            std::fs::write(&config_path, &edited).unwrap();
+
+            let error = finish_config_fmt(&config_path, &source_path, &original, formatted, check)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("changed while resolving"));
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), edited);
             assert_eq!(std::fs::read_to_string(&source_path).unwrap(), source);
         }
     }
