@@ -6,6 +6,16 @@ use crate::commands::*;
 use crate::self_update::*;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Order fields inside independent [[plugins]] entries without changing plugin order
+    Fmt {
+        /// Exit with an error if formatting is needed, without writing
+        #[arg(long)]
+        check: bool,
+    },
+}
 // Clap 4 styling: section headers / usage / literals / placeholders を色分けする。
 // `const` で渡せるようにビルダ経由で作成 (clap 4.5+ は Styles::styled() が const)。
 const CLI_STYLES: clap::builder::styling::Styles = {
@@ -324,10 +334,13 @@ enum Commands {
         no_tui: bool,
     },
 
-    /// Open config.toml in $EDITOR
+    /// Open config.toml in $EDITOR or format it
     ///
-    /// Runs `sync` automatically after the editor exits.
-    Config,
+    /// Without a subcommand, regenerates the loader if the file changed.
+    Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommand>,
+    },
 
     /// Print or write the init.lua loader snippet
     ///
@@ -611,11 +624,14 @@ async fn run_cli() -> Result<()> {
                 break;
             }
         }
-        Commands::Config => {
+        Commands::Config { command: None } => {
             if run_config().await? {
                 run_generate(false).await?;
             }
         }
+        Commands::Config {
+            command: Some(ConfigCommand::Fmt { check }),
+        } => run_config_fmt(check).await?,
         Commands::Init { write } => {
             run_init(write).await?;
         }
