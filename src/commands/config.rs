@@ -84,33 +84,21 @@ fn finish_config_fmt(
     formatted: Cow<'_, str>,
     check: bool,
 ) -> Result<()> {
-    if target != config_path {
-        let source = std::fs::read_to_string(target)
-            .with_context(|| format!("Reading {}", target.display()))?;
-        anyhow::ensure!(
-            source == original,
-            "{} differs from its chezmoi source ({}); reconcile the files before formatting",
-            config_path.display(),
-            target.display()
-        );
-    }
-    let current = std::fs::read(config_path)
-        .with_context(|| format!("Re-reading {}", config_path.display()))?;
-    anyhow::ensure!(
-        current == original.as_bytes(),
-        "{} changed while resolving the formatting target; retry with the current file",
-        config_path.display()
-    );
-    let Cow::Owned(output) = formatted else {
-        return Ok(());
+    let output = match formatted {
+        Cow::Owned(output) if !check => output,
+        formatted => {
+            check_config_snapshot(config_path, target, original)?;
+            anyhow::ensure!(
+                matches!(formatted, Cow::Borrowed(_)),
+                "{} needs formatting (run rvpm config fmt)",
+                target.display()
+            );
+            return Ok(());
+        }
     };
-    anyhow::ensure!(
-        !check,
-        "{} needs formatting (run rvpm config fmt)",
-        target.display()
-    );
-    replace_config(target, output.as_bytes())
-        .with_context(|| format!("Writing {}", target.display()))?;
+    replace_config(config_path, target, original, |file| {
+        file.write_all(output.as_bytes())
+    })?;
     println!("Formatted {}", target.display());
     if target != config_path {
         println!("Run `chezmoi apply` to apply the formatted source.");
@@ -118,17 +106,68 @@ fn finish_config_fmt(
     Ok(())
 }
 
-fn replace_config(target: &Path, output: &[u8]) -> std::io::Result<()> {
+fn check_config_snapshot(config_path: &Path, target: &Path, original: &str) -> Result<()> {
+    let current = std::fs::read(config_path)
+        .with_context(|| format!("Re-reading {}", config_path.display()))?;
+    anyhow::ensure!(
+        current == original.as_bytes(),
+        "{} changed while resolving or formatting; retry with the current file",
+        config_path.display()
+    );
+    if target != config_path {
+        let source =
+            std::fs::read(target).with_context(|| format!("Reading {}", target.display()))?;
+        anyhow::ensure!(
+            source == original.as_bytes(),
+            "{} differs from its chezmoi source ({}); reconcile the files before formatting",
+            config_path.display(),
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+fn replace_config(
+    config_path: &Path,
+    target: &Path,
+    original: &str,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let resolve = || {
+        target
+            .canonicalize()
+            .with_context(|| format!("Resolving {}", target.display()))
+    };
     // Resolve symlinks so replacing the file leaves the link itself intact.
-    let target = target.canonicalize()?;
-    let permissions = std::fs::metadata(&target)?.permissions();
+    let resolved = resolve()?;
+    let tmp = stage_config(&resolved, write)
+        .with_context(|| format!("Preparing replacement for {}", target.display()))?;
+
+    // Check both files after the potentially slow write and sync, with the
+    // file we are about to replace checked last.
+    anyhow::ensure!(
+        resolve()? == resolved,
+        "{} changed its target while formatting; retry with the current file",
+        target.display()
+    );
+    check_config_snapshot(config_path, target, original)?;
+    tmp.persist(resolved)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Replacing {}", target.display()))?;
+    Ok(())
+}
+
+fn stage_config(
+    target: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let permissions = std::fs::metadata(target)?.permissions();
     let parent = target.parent().expect("config file has a parent");
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(output)?;
+    write(tmp.as_file_mut())?;
     tmp.as_file().set_permissions(permissions)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(target).map_err(|error| error.error)?;
-    Ok(())
+    Ok(tmp)
 }
 
 fn field_order(key: &str) -> usize {
@@ -532,6 +571,39 @@ url = 'owner/test'
         .unwrap_err();
         assert!(error.to_string().contains("cannot resolve source"));
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), original);
+    }
+
+    #[test]
+    fn config_fmt_preserves_edits_saved_while_preparing_replacement() {
+        for managed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let destination = dir.path().join("config.toml");
+            let target = if managed {
+                dir.path().join("source.toml")
+            } else {
+                destination.clone()
+            };
+            let original = "[[plugins]]\nlazy = true\nurl = 'owner/test'\n";
+            let edited = original.replace("owner/test", "owner/local");
+            std::fs::write(&destination, original).unwrap();
+            std::fs::write(&target, original).unwrap();
+            let formatted = format_config(original).unwrap();
+
+            let result = replace_config(&destination, &target, original, |file| {
+                file.write_all(formatted.as_bytes())?;
+                std::fs::write(&target, &edited)
+            });
+
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), edited);
+            assert!(result.is_err());
+            if managed {
+                assert_eq!(std::fs::read_to_string(&destination).unwrap(), original);
+            }
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                if managed { 2 } else { 1 }
+            );
+        }
     }
 
     #[cfg(windows)]
