@@ -1421,13 +1421,16 @@ mod tests {
                 !fixture.join(".git").join(MARKER).exists(),
                 "git init used the inherited template directory"
             );
-            for (key, value) in [("user.name", "test"), ("user.email", "test@test.com")] {
-                let output = fixture_git_cmd(&fixture)
-                    .args(["config", "--local", "--get", key])
-                    .output()
-                    .unwrap();
-                assert!(output.status.success(), "missing fixture setting {key}");
-                assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), value);
+            let output = checked_fixture_git(
+                &fixture,
+                &["config", "--local", "--get-regexp", r"^user\.(name|email)$"],
+            );
+            let config = std::str::from_utf8(&output).unwrap();
+            for setting in ["user.name test", "user.email test@test.com"] {
+                assert!(
+                    config.lines().any(|line| line == setting),
+                    "missing fixture setting {setting}: {config}"
+                );
             }
             return;
         }
@@ -1459,7 +1462,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_status_not_installed() {
-        isolated_git_test!(test_get_status_not_installed);
         let root = tempdir().unwrap();
         let dst = root.path().join("nonexistent");
         let repo = Repo::new("dummy", &dst, None);
@@ -1527,7 +1529,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_fails_when_not_installed() {
-        isolated_git_test!(test_update_fails_when_not_installed);
         let root = tempdir().unwrap();
         let dst = root.path().join("nonexistent");
         let repo = Repo::new("dummy/repo", &dst, None);
@@ -2032,7 +2033,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_revision_locally_returns_none_on_missing_clone() {
-        isolated_git_test!(test_resolve_revision_locally_returns_none_on_missing_clone);
         let root = tempdir().unwrap();
         let dst = root.path().join("never-cloned");
         let repo = Repo::new("dummy", &dst, None);
