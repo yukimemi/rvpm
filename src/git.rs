@@ -1284,41 +1284,43 @@ fn resolve_rev_for_checkout(dst: &Path, rev: &str) -> Result<String> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::process::Command as StdCommand;
     use tempfile::tempdir;
     use tokio::process::Command;
 
-    fn fixture_git_cmd(dir: &Path) -> std::process::Command {
-        let mut cmd = std::process::Command::new("git");
-        // Git hooks export repository-local variables (including an absolute
-        // GIT_DIR in linked worktrees). A fixture must operate on `dir`, not
-        // the repository running the test suite. These are the variables
-        // listed by `git rev-parse --local-env-vars`.
-        for key in [
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_CONFIG",
-            "GIT_CONFIG_PARAMETERS",
-            "GIT_CONFIG_COUNT",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_IMPLICIT_WORK_TREE",
-            "GIT_GRAFT_FILE",
-            "GIT_INDEX_FILE",
-            "GIT_NO_REPLACE_OBJECTS",
-            "GIT_REPLACE_REF_BASE",
-            "GIT_PREFIX",
-            "GIT_SHALLOW_FILE",
-            "GIT_COMMON_DIR",
-        ] {
-            cmd.env_remove(key);
+    fn isolate_git_env(cmd: &mut StdCommand, dir: &Path) {
+        for (key, _) in std::env::vars_os() {
+            let name = key.as_encoded_bytes();
+            if [b"GIT_".as_slice(), b"GITOXIDE_"].iter().any(|prefix| {
+                name.get(..prefix.len()).is_some_and(|start| {
+                    if cfg!(windows) {
+                        start.eq_ignore_ascii_case(prefix)
+                    } else {
+                        start == *prefix
+                    }
+                })
+            }) {
+                cmd.env_remove(key);
+            }
         }
+        let home = dir.join(".rvpm-test-home");
         cmd.current_dir(dir)
+            .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", dir.join(".gitconfig-test"))
+            .env("GIT_CONFIG_SYSTEM", home.join("config-system"))
+            .env("GIT_CONFIG_GLOBAL", home.join("config-global"))
             .env("GIT_AUTHOR_NAME", "test")
             .env("GIT_AUTHOR_EMAIL", "test@test.com")
             .env("GIT_COMMITTER_NAME", "test")
             .env("GIT_COMMITTER_EMAIL", "test@test.com");
+    }
+
+    fn fixture_git_cmd(dir: &Path) -> StdCommand {
+        let mut cmd = StdCommand::new("git");
+        isolate_git_env(&mut cmd, dir);
         cmd
     }
 
@@ -1326,51 +1328,136 @@ mod tests {
         fixture_git_cmd(dir).into()
     }
 
-    // Ensures the test process itself has a committer identity gix can find,
-    // for code paths (Repo::sync / Repo::update / Repo::checkout_locally) that
-    // create or mutate dst repos via gix-in-process — those don't go through
-    // `git_cmd`'s per-Command env, so they need either repo-local config or
-    // process-level env vars. We use env vars because dst repos are created
-    // *by* gix (sync) and we don't have a hook to write their .git/config.
-    //
-    // `Once` keeps this safe under the parallel test runner: env mutation
-    // happens exactly once, before any test reads the env.
-    fn ensure_committer_env() {
-        use std::sync::Once;
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            // SAFETY: called on first git_init_with_user, before any test
-            // gix-call. No other test code mutates these vars, so racing
-            // reads from gix are stable after this single write.
-            unsafe {
-                std::env::set_var("GIT_AUTHOR_NAME", "test");
-                std::env::set_var("GIT_AUTHOR_EMAIL", "test@test.com");
-                std::env::set_var("GIT_COMMITTER_NAME", "test");
-                std::env::set_var("GIT_COMMITTER_EMAIL", "test@test.com");
-            }
-        });
+    fn fixture_test_command(dir: &Path, name: &str) -> StdCommand {
+        let mut cmd = StdCommand::new(std::env::current_exe().unwrap());
+        isolate_git_env(&mut cmd, dir);
+        cmd.env("TMPDIR", dir)
+            .env("TEMP", dir)
+            .env("TMP", dir)
+            .args(["--exact", name]);
+        cmd
     }
 
-    // `git init` + write `[user]` into the repo's local `.git/config` so that
-    // gix-based code paths (Repo::checkout_locally, sync_impl, …) running
-    // inside the test process can find a committer for reflog updates. The
-    // env vars set on `git_cmd` only reach the spawned `git` CLI; they do
-    // NOT propagate to the parent test process where gix actually executes —
-    // hence both the per-repo write and the process-level env var below.
+    fn assert_fixture_test_passed(cmd: &mut StdCommand) {
+        let output = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{cmd:?} exited with {}:\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // gix reads process-wide environment variables. Start the exact test in
+    // a clean process instead of mutating the parallel test runner's env.
+    fn run_fixture_test(name: &str) -> bool {
+        const CHILD: &str = "RVPM_TEST_GIT_FIXTURE";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return false;
+        }
+        let root = tempdir().unwrap();
+        assert_fixture_test_passed(fixture_test_command(root.path(), name).env(CHILD, name));
+        true
+    }
+
+    macro_rules! isolated_git_test {
+        ($name:ident) => {
+            if run_fixture_test(concat!("git::tests::", stringify!($name))) {
+                return;
+            }
+        };
+    }
+
+    fn checked_fixture_git(dir: &Path, args: &[&str]) -> Vec<u8> {
+        let output = fixture_git_cmd(dir).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn init_fixture_repo(dir: &Path) {
+        checked_fixture_git(dir, &["init", "-q", "-b", "main"]);
+        let git_dir = checked_fixture_git(dir, &["rev-parse", "--absolute-git-dir"]);
+        let git_dir = std::str::from_utf8(&git_dir)
+            .unwrap()
+            .trim_end_matches(['\r', '\n']);
+        assert_eq!(
+            fs::canonicalize(git_dir).unwrap(),
+            fs::canonicalize(dir.join(".git")).unwrap(),
+            "git must resolve to the fixture repository"
+        );
+    }
+
     async fn git_init_with_user(dir: &Path) {
-        ensure_committer_env();
-        for args in [
-            &["init"][..],
-            &["config", "user.name", "test"],
-            &["config", "user.email", "test@test.com"],
-        ] {
-            let output = git_cmd(dir).args(args).output().await.unwrap();
+        init_fixture_repo(dir);
+        for (key, value) in [("user.name", "test"), ("user.email", "test@test.com")] {
+            let output = git_cmd(dir)
+                .args(["config", "--local", key, value])
+                .output()
+                .await
+                .unwrap();
             assert!(
                 output.status.success(),
-                "git {args:?} failed: {}",
+                "git config {key} failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fixture_init_ignores_hook_git_environment() {
+        const CHILD: &str = "RVPM_TEST_DIRTY_GIT_FIXTURE";
+        const MARKER: &str = "rvpm-template-marker";
+
+        if let Some(root) = std::env::var_os(CHILD) {
+            let fixture = Path::new(&root).join("fixture");
+            fs::create_dir(&fixture).unwrap();
+            git_init_with_user(&fixture).await;
+            assert!(
+                !fixture.join(".git").join(MARKER).exists(),
+                "git init used the inherited template directory"
+            );
+            let output = checked_fixture_git(
+                &fixture,
+                &["config", "--local", "--get-regexp", r"^user\.(name|email)$"],
+            );
+            let config = std::str::from_utf8(&output).unwrap();
+            for setting in ["user.name test", "user.email test@test.com"] {
+                assert!(
+                    config.lines().any(|line| line == setting),
+                    "missing fixture setting {setting}: {config}"
+                );
+            }
+            return;
+        }
+
+        let root = tempdir().unwrap();
+        let decoy = root.path().join("decoy");
+        let decoy_git = decoy.join(".git");
+        let template = root.path().join("template");
+        fs::create_dir_all(decoy_git.join("objects")).unwrap();
+        fs::create_dir(decoy_git.join("refs")).unwrap();
+        fs::write(decoy_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let config = decoy_git.join("config");
+        let original = b"[core]\n\tbare = false\n[user]\n\tname = Decoy\n";
+        fs::write(&config, original).unwrap();
+        fs::create_dir(&template).unwrap();
+        fs::write(template.join(MARKER), "").unwrap();
+
+        let mut cmd = fixture_test_command(
+            root.path(),
+            "git::tests::fixture_init_ignores_hook_git_environment",
+        );
+        cmd.env(CHILD, root.path())
+            .env("GIT_DIR", decoy_git)
+            .env("GIT_WORK_TREE", decoy)
+            .env("GIT_TEMPLATE_DIR", template);
+        assert_fixture_test_passed(&mut cmd);
+        assert_eq!(fs::read(config).unwrap(), original);
     }
 
     #[tokio::test]
@@ -1383,6 +1470,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_status_clean() {
+        isolated_git_test!(test_get_status_clean);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         fs::create_dir_all(&src).unwrap();
@@ -1401,6 +1489,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_status_modified() {
+        isolated_git_test!(test_get_status_modified);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         fs::create_dir_all(&src).unwrap();
@@ -1420,6 +1509,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_status_errors_on_invalid_rev() {
+        isolated_git_test!(test_get_status_errors_on_invalid_rev);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         fs::create_dir_all(&src).unwrap();
@@ -1458,6 +1548,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_clones_new_repo() {
+        isolated_git_test!(test_sync_clones_new_repo);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         let dst = root.path().join("dst");
@@ -1489,6 +1580,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_updates_existing_repo() {
+        isolated_git_test!(test_sync_updates_existing_repo);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         let dst = root.path().join("dst");
@@ -1536,6 +1628,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_breaking_commit_detected() {
+        isolated_git_test!(test_sync_breaking_commit_detected);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         let dst = root.path().join("dst");
@@ -1578,6 +1671,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remote_head_reports_tracking_branch_tip() {
+        isolated_git_test!(test_remote_head_reports_tracking_branch_tip);
         // Mirrors the "held back by lockfile pin" scenario: pin to an old
         // commit, advance the remote, verify that remote_head reflects the
         // new remote tip while HEAD stays at the pin.
@@ -1751,6 +1845,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fetch_only_updates_tracking_ref_without_moving_head() {
+        isolated_git_test!(test_fetch_only_updates_tracking_ref_without_moving_head);
         // cooldown gate primitive: `fetch()` must bring the new remote tip
         // into the local DB (visible via remote_head) while HEAD stays put.
         let root = tempdir().unwrap();
@@ -1798,6 +1893,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_reset_to_remote_tip_advances_head_without_network() {
+        isolated_git_test!(test_reset_to_remote_tip_advances_head_without_network);
         // After a separate fetch, reset_to_remote_tip must move HEAD (and the
         // worktree) to the tracking tip and report the GitChange — the
         // "Advance" half of the cooldown gate.
@@ -1845,6 +1941,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_time_reads_committer_date() {
+        isolated_git_test!(test_commit_time_reads_committer_date);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         let dst = root.path().join("dst");
@@ -1877,6 +1974,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_revision_locally_handles_sha_branch_tag_and_missing() {
+        isolated_git_test!(test_resolve_revision_locally_handles_sha_branch_tag_and_missing);
         // Fast-path comparison depends on being able to resolve branch/tag
         // refs to SHAs locally without hitting the network. Exercise all
         // four cases (full SHA / branch / tag / bogus) from a single repo.
@@ -1943,6 +2041,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_revision_locally_peels_annotated_tag_to_commit() {
+        isolated_git_test!(test_resolve_revision_locally_peels_annotated_tag_to_commit);
         // Annotated tags are backed by their own tag object whose SHA differs
         // from the commit they point at. Plain `rev_parse_single` returns the
         // tag-object SHA, which would never match HEAD and silently disable
@@ -1979,6 +2078,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_checkout_locally_moves_head_to_existing_commit() {
+        isolated_git_test!(test_checkout_locally_moves_head_to_existing_commit);
         // --no-refresh path: HEAD at commit B, user wants A, and A is already
         // in the local object DB. `checkout_locally` must move HEAD without
         // talking to the network. We build the DB directly with `git init` +
@@ -2124,6 +2224,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_resolves_non_default_branch_via_full_refspec() {
+        isolated_git_test!(test_sync_resolves_non_default_branch_via_full_refspec);
         // 非デフォルト branch 名 (e.g. `v1`) を rev に指定したとき、fetch が
         // ちゃんと remote tracking ref を作って checkout が成功することを確認。
         // user 報告: blink.cmp の `rev = "v1"` が "rev not found" になるバグの
@@ -2201,6 +2302,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_checkout_locally_errors_when_rev_not_present() {
+        isolated_git_test!(test_checkout_locally_errors_when_rev_not_present);
         // The commit isn't in the local object DB → error. Caller uses this
         // signal to fall through to full sync (or surface under --no-refresh).
         let root = tempdir().unwrap();
@@ -2231,6 +2333,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_returns_change_or_none() {
+        isolated_git_test!(test_update_returns_change_or_none);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         let dst = root.path().join("dst");
@@ -2287,6 +2390,7 @@ mod tests {
     /// `<from>..<to>` で README.md / doc/ の変更が拾え、無関係ファイルが落ちる。
     #[tokio::test]
     async fn test_doc_files_changed_filters_to_doc_set() {
+        isolated_git_test!(test_doc_files_changed_filters_to_doc_set);
         let root = tempdir().unwrap();
         let src = root.path().join("repo");
         fs::create_dir_all(&src).unwrap();
@@ -2345,6 +2449,7 @@ mod tests {
     /// repo open / rev parse 失敗で空 Vec (resilience)。
     #[tokio::test]
     async fn test_doc_files_changed_resilient_to_missing_repo() {
+        isolated_git_test!(test_doc_files_changed_resilient_to_missing_repo);
         let root = tempdir().unwrap();
         let nowhere = root.path().join("nowhere");
         let files = doc_files_changed(&nowhere, "deadbeef", "cafebabe");
@@ -2354,6 +2459,7 @@ mod tests {
     /// unified diff の hunk header と +/- 行が想定どおり生成される。
     #[tokio::test]
     async fn test_doc_file_patch_emits_unified_diff() {
+        isolated_git_test!(test_doc_file_patch_emits_unified_diff);
         let root = tempdir().unwrap();
         let src = root.path().join("repo");
         fs::create_dir_all(&src).unwrap();
@@ -2408,6 +2514,7 @@ mod tests {
     /// 追加ファイルでも patch が出る (`/dev/null` 起点でなくても header は出す)。
     #[tokio::test]
     async fn test_doc_file_patch_handles_addition() {
+        isolated_git_test!(test_doc_file_patch_handles_addition);
         let root = tempdir().unwrap();
         let src = root.path().join("repo");
         fs::create_dir_all(&src).unwrap();
@@ -2458,6 +2565,7 @@ mod tests {
     /// バイナリ blob は `Binary files ... differ` の 1 行に丸める。
     #[tokio::test]
     async fn test_doc_file_patch_handles_binary_blob() {
+        isolated_git_test!(test_doc_file_patch_handles_binary_blob);
         let root = tempdir().unwrap();
         let src = root.path().join("repo");
         fs::create_dir_all(&src).unwrap();
@@ -2517,6 +2625,7 @@ mod tests {
     /// `None`。`unwrap_or_default` を使っていないことを担保する回帰テスト。
     #[tokio::test]
     async fn test_doc_file_patches_skips_paths_not_in_diff() {
+        isolated_git_test!(test_doc_file_patches_skips_paths_not_in_diff);
         let root = tempdir().unwrap();
         let src = root.path().join("repo");
         fs::create_dir_all(&src).unwrap();
@@ -2569,6 +2678,7 @@ mod tests {
     /// unified diff の output で行と行が連結しない。retro-fix 防止。
     #[tokio::test]
     async fn test_doc_file_patch_lines_are_separated() {
+        isolated_git_test!(test_doc_file_patch_lines_are_separated);
         let root = tempdir().unwrap();
         let src = root.path().join("repo");
         fs::create_dir_all(&src).unwrap();
@@ -2622,6 +2732,7 @@ mod tests {
     /// 該当ファイルが diff に含まれない場合は `None`。
     #[tokio::test]
     async fn test_doc_file_patch_returns_none_for_unchanged_path() {
+        isolated_git_test!(test_doc_file_patch_returns_none_for_unchanged_path);
         let root = tempdir().unwrap();
         let src = root.path().join("repo");
         fs::create_dir_all(&src).unwrap();
@@ -2756,6 +2867,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_tag_pattern_against_real_repo() {
+        isolated_git_test!(test_resolve_tag_pattern_against_real_repo);
         // タグ列挙経路 (gix references API) も含めて end-to-end で確認。
         let root = tempdir().unwrap();
         let src = root.path().join("src");
@@ -2779,6 +2891,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_tag_pattern_errors_when_no_match() {
+        isolated_git_test!(test_resolve_tag_pattern_errors_when_no_match);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         fs::create_dir_all(&src).unwrap();
@@ -2803,6 +2916,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_with_rev_pattern_lands_on_max_tag() {
+        isolated_git_test!(test_sync_with_rev_pattern_lands_on_max_tag);
         // sync_impl 経路全体で pattern → tag 解決 → checkout が動くこと。
         // user の典型: `rev = "/^v1\\..*/"` で blink.cmp 系の "must be on a tag"
         // 警告を回避。
@@ -2874,6 +2988,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_with_rev_pattern_errors_when_no_tag_matches() {
+        isolated_git_test!(test_sync_with_rev_pattern_errors_when_no_tag_matches);
         // パターンに合うタグが remote に無いケース → fetch 後の解決でエラー。
         let root = tempdir().unwrap();
         let src = root.path().join("src");
@@ -2916,7 +3031,7 @@ mod tests {
     /// 問題にならないが、local origin のテストでは明示が必要。)
     async fn allow_any_sha1_in_want(dir: &Path) {
         git_cmd(dir)
-            .args(["config", "uploadpack.allowAnySHA1InWant", "true"])
+            .args(["config", "--local", "uploadpack.allowAnySHA1InWant", "true"])
             .output()
             .await
             .unwrap();
@@ -2924,6 +3039,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_fetches_pinned_sha_missing_from_fresh_clone() {
+        isolated_git_test!(test_sync_fetches_pinned_sha_missing_from_fresh_clone);
         // user 報告の再現: clone dir を削除 → rvpm sync が depth-1 で再 clone
         // → rvpm.lock の古い pin commit が local DB に無く "rev not found"。
         // fresh clone 経路でも fallback が発動して pin commit に checkout
@@ -2952,6 +3068,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_existing_clone_fetches_missing_pinned_sha() {
+        isolated_git_test!(test_sync_existing_clone_fetches_missing_pinned_sha);
         // 既存 clone 経路でも同じ fallback が効くこと。rev=None で sync した
         // depth-1 clone (= tip のみ保持) に対し、2 commit 前の pin を指定して
         // 再 sync すると、Deepen(1) だけでは pin commit は降りてこない。
@@ -2980,6 +3097,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_fetches_missing_pinned_sha() {
+        isolated_git_test!(test_update_fetches_missing_pinned_sha);
         // update_impl 経路でも同じ fallback が効くこと。
         let root = tempdir().unwrap();
         let src = root.path().join("src");
@@ -3005,6 +3123,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_missing_branch_rev_keeps_original_error() {
+        isolated_git_test!(test_sync_missing_branch_rev_keeps_original_error);
         // 40-hex SHA 以外 (branch 名等) の checkout 失敗は fetch-and-retry を
         // 発動せず、従来どおりの "rev not found" エラーを返す。
         let root = tempdir().unwrap();
@@ -3026,6 +3145,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_unfetchable_pinned_sha_surfaces_error() {
+        isolated_git_test!(test_sync_unfetchable_pinned_sha_surfaces_error);
         // remote に存在しない 40-hex SHA は fallback の fetch 自体も失敗する
         // ので、最終的にエラーが表面化する (silent success しない)。
         let root = tempdir().unwrap();
@@ -3047,6 +3167,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_reclones_when_dst_is_not_a_git_repo() {
+        isolated_git_test!(test_sync_reclones_when_dst_is_not_a_git_repo);
         // user 報告の LuaSnip ケース: dir だけ残って `.git` が無い壊れた clone
         // は、fetch_impl が "not a git repository" でコケる代わりに、削除して
         // fresh clone に fall through する。remote URL (file:// 含む) 限定 —
@@ -3075,6 +3196,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_keeps_local_path_dst_even_if_broken() {
+        isolated_git_test!(test_sync_keeps_local_path_dst_even_if_broken);
         // local path URL (= dev / mirror の可能性) の dst は壊れていても絶対に
         // 削除しない — 従来どおりのエラーで止まる (データ損壊防止ガード)。
         let root = tempdir().unwrap();
@@ -3103,6 +3225,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_revision_locally_with_pattern() {
+        isolated_git_test!(test_resolve_revision_locally_with_pattern);
         // fast-path 比較経路: pattern → tag 解決 → commit SHA が返ること。
         let root = tempdir().unwrap();
         let src = root.path().join("src");
@@ -3145,6 +3268,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_single_plugin_syncs_missing() {
+        isolated_git_test!(test_update_single_plugin_syncs_missing);
         let root = tempdir().unwrap();
         let src = root.path().join("src");
         let dst = root.path().join("dst");
@@ -3249,6 +3373,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_single_plugin_cooldown_holds_fresh_tip() {
+        isolated_git_test!(test_update_single_plugin_cooldown_holds_fresh_tip);
         let root = tempdir().unwrap();
         let (plugin, src, dst, cache_root, initial) = setup_cloned_plugin(root.path()).await;
         let new_tip = commit_to(&src, "v2", "advance").await;
@@ -3279,6 +3404,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_single_plugin_cooldown_advances_matured_tip() {
+        isolated_git_test!(test_update_single_plugin_cooldown_advances_matured_tip);
         let root = tempdir().unwrap();
         let (plugin, src, dst, cache_root, initial) = setup_cloned_plugin(root.path()).await;
         let new_tip = commit_to(&src, "v2", "advance").await;
@@ -3310,6 +3436,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_single_plugin_cooldown_advances_old_commit_date() {
+        isolated_git_test!(test_update_single_plugin_cooldown_advances_old_commit_date);
         // Dormant repo: the new tip's committer date is ancient → applies
         // immediately even on first observation.
         let root = tempdir().unwrap();
@@ -3342,6 +3469,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_single_plugin_cooldown_falls_back_to_matured_observed() {
+        isolated_git_test!(test_update_single_plugin_cooldown_falls_back_to_matured_observed);
         // Active repo: tip is too fresh, but an intermediate commit observed
         // long enough ago must be checked out instead (delayed following).
         let root = tempdir().unwrap();
@@ -3400,13 +3528,7 @@ mod tests {
         let root = tempdir().unwrap();
         let dst = root.path().join("dst");
         std::fs::create_dir_all(&dst).unwrap();
-        assert!(
-            fixture_git_cmd(&dst)
-                .args(["init", "-q", "-b", "main"])
-                .status()
-                .unwrap()
-                .success()
-        );
+        init_fixture_repo(&dst);
         fs::write(
             dst.join(".git").join("config"),
             format!(
@@ -3420,6 +3542,7 @@ mod tests {
 
     #[test]
     fn tracked_branch_from_config_reads_merge_before_remote() {
+        isolated_git_test!(tracked_branch_from_config_reads_merge_before_remote);
         // git config key order is not semantic; `merge` may precede `remote`.
         let root = config_repo("[branch \"main\"]\n\tmerge = refs/heads/main\n\tremote = origin\n");
         let repo = gix::open(root.path().join("dst")).unwrap();
@@ -3432,6 +3555,7 @@ mod tests {
 
     #[test]
     fn tracked_branch_from_config_skips_other_remotes() {
+        isolated_git_test!(tracked_branch_from_config_skips_other_remotes);
         let root = config_repo(
             "[branch \"main\"]\n\tremote = upstream\n\tmerge = refs/heads/main\n\
              [branch \"dev\"]\n\tremote = origin\n\tmerge = refs/heads/dev\n",
@@ -3446,6 +3570,7 @@ mod tests {
 
     #[test]
     fn tracked_branch_from_config_rejects_ambiguous_targets() {
+        isolated_git_test!(tracked_branch_from_config_rejects_ambiguous_targets);
         let root = config_repo(
             "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n\
              [branch \"dev\"]\n\tremote = origin\n\tmerge = refs/heads/dev\n",
@@ -3456,6 +3581,7 @@ mod tests {
 
     #[test]
     fn tracked_branch_from_config_tolerates_loose_spacing() {
+        isolated_git_test!(tracked_branch_from_config_tolerates_loose_spacing);
         let root =
             config_repo("[branch \"main\"]\n\tremote\t=\torigin\n\tmerge = refs/heads/main\n");
         let repo = gix::open(root.path().join("dst")).unwrap();
@@ -3468,6 +3594,7 @@ mod tests {
 
     #[test]
     fn tracked_branch_from_config_none_when_unmatched() {
+        isolated_git_test!(tracked_branch_from_config_none_when_unmatched);
         let root =
             config_repo("[branch \"main\"]\n\tremote = upstream\n\tmerge = refs/heads/main\n");
         let repo = gix::open(root.path().join("dst")).unwrap();
