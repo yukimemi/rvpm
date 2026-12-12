@@ -744,7 +744,7 @@ const README_COMMAND_PLACEHOLDERS: &[&str] = &[
 /// [vars] セクションを TOML 全体パースなしでテキストから抽出する。
 /// `{% if %}` 等の Tera 構文が含まれていても安全。
 /// `[vars.sub]` のようなサブテーブルも正しく含める。
-fn extract_vars_section(toml_str: &str) -> String {
+pub(crate) fn extract_vars_section(toml_str: &str) -> String {
     let mut in_vars = false;
     let mut vars_lines = vec!["[vars]".to_string()];
     for line in toml_str.lines() {
@@ -786,7 +786,7 @@ fn extract_vars_section(toml_str: &str) -> String {
     vars_lines.join("\n")
 }
 
-pub fn parse_config(toml_str: &str) -> Result<Config> {
+pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     // 1. [vars] セクションをテキストベースで抽出 (TOML パーサー不要)
     let vars_toml = extract_vars_section(toml_str);
 
@@ -855,7 +855,11 @@ pub fn parse_config(toml_str: &str) -> Result<Config> {
     //    書いた `{{ ... }}` / `{% ... %}` サンプルが誤って評価されない
     //    (`render` だとコメントも生テキストとして Tera に渡り、未定義
     //    変数参照などがそのままレンダーエラーになっていた)。
-    let rendered = engine.render_toml(toml_str, &context)?;
+    Ok(engine.render_toml(toml_str, &context)?)
+}
+
+pub fn parse_config(toml_str: &str) -> Result<Config> {
+    let rendered = render_config(toml_str)?;
 
     // 8. 旧 `[options.store]` は v3.10 で `[options.browse]` に改名された。
     //    serde は未知のフィールドを黙って無視するので、そのままだと
