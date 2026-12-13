@@ -25,19 +25,6 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "ansi-to-tui"
-version = "8.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e42366bb9d958f042bf58f0a85e1b2d091997c1257ca49bddd7e4827aadc65fd"
-dependencies = [
- "nom 8.0.0",
- "ratatui-core",
- "simdutf8",
- "smallvec",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "ansi-to-tui"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "818397e178e5f9b7a55c5256f319be4a326c778d0af6184152a876a1a97aca84"
@@ -3822,7 +3809,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "rvpm"
 version = "3.55.0"
 dependencies = [
- "ansi-to-tui 9.0.0",
+ "ansi-to-tui",
  "anyhow",
  "async-trait",
  "clap",
@@ -4704,11 +4691,11 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tui-markdown"
-version = "0.3.13"
+version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cfb7c11a39510870d32639a98de09d95cd68f1be22a5526617d26c39de07a22"
+checksum = "17902f869e369281ace8f354908ccab5cbcff41e6a47be6c5087604c7a7e5fff"
 dependencies = [
- "ansi-to-tui 8.0.1",
+ "ansi-to-tui",
  "itertools 0.15.0",
  "pulldown-cmark",
  "ratatui-core",
