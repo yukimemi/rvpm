@@ -1,9 +1,9 @@
 preset = "github.com/yukimemi/pj-presets:rust-cli"
-applied_at = "2026-12-05T03:22:40.894477663Z"
+applied_at = "2026-12-15T03:28:18.683644211Z"
 
 [[templates]]
 source = "github.com/yukimemi/pj-base"
-rev = "2bfeb32ed9befa8f3c410ed29a3954ee286d19e8"
+rev = "97f88945d9c7c8efd0986e01acefc2f1c01b696f"
 version = "0.18.0"
 
 [[templates]]
@@ -33,7 +33,7 @@ content_hash = "486c974de88903113ed99b4e643432b7050e88f1031276f5263e8da7b43fe11e
 content_hash = "6d380d1ecc2f882c2011429d548a6f3c774b74f0c757d884453e4667172acc2a"
 
 [files.".github/workflows/apm-bump.yml"]
-content_hash = "0a0c9c6b744b1fe50665481a003c5b595922e2c811428b6cb35bfb8e79434c15"
+content_hash = "6516f45e93710c8a3178c88560d6467a384a8afae73b2ae27e2664ae07af2410"
 
 [files.".github/workflows/auto-tag.yml"]
 content_hash = "4e2735f40c2ae61014810159a2458da2edc1646589f5f65d9f2f3d099366c9a8"
