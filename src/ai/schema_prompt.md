@@ -42,11 +42,11 @@ cond = "vim.fn.has('win32') == 1"   # optional Lua expression; load only when tr
 when = "{{ is_windows() }}"         # optional compile-time gate; Tera-rendered, falsy => plugin excluded entirely (no clone/loader)
 ```
 
-Config templates can use `is_windows()`, `is_linux()`, `is_mac()`, and
-`system.*` in both `[vars]` string values and the rest of the config.
-Use `{% if is_windows() %}` inside a plugin entry to select a `build` or
-`build_lua` field. Existing `env.*` lookups and the legacy `is_windows`
-boolean remain supported.
+Both fresh and merged plugin proposals must be valid TOML before rendering.
+Use Tera only inside quoted values, for example `when = "{{ is_windows() }}"`;
+do not emit standalone Tera directives. Quoted values can also use
+`is_linux()`, `is_mac()`, `system.*`, `env.*`, and the legacy `is_windows`
+boolean.
 
 ## Hook file conventions
 
