@@ -976,6 +976,39 @@ on_event = [
     }
 
     #[test]
+    fn config_fmt_handles_os_helper_build_branch_and_system_vars() {
+        let input = r#"[vars]
+os = '{{ system.os }}'
+cwd = '{{ system.cwd }}'
+
+[options]
+{% if vars.os == system.os and vars.cwd == system.cwd %}
+chezmoi = true
+{% else %}
+chezmoi = false
+{% endif %}
+
+[[plugins]]
+lazy = true
+url = 'owner/hook'
+{% if is_windows() %}
+build = 'win-build'
+{% else %}
+build_lua = 'require("hook").build()'
+{% endif %}
+
+[[plugins]]
+lazy = true
+url = 'owner/plain'
+"#;
+        let (formatted, projected) = format_config_source(input).unwrap();
+        // Dynamic vars leave subsequent plugin tables opaque to the formatter.
+        assert_eq!(formatted, input);
+        // Source routing still uses the rendered values, not the projection.
+        assert!(config_fmt_managed(&formatted, projected).unwrap());
+    }
+
+    #[test]
     fn config_fmt_does_not_treat_multiline_string_contents_as_headers() {
         let input = "\
 [[plugins]]

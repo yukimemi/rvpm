@@ -647,13 +647,17 @@ is unchanged.
 base = "~/.cache/rvpm"
 full = "{{ vars.base }}/custom"   # → "~/.cache/rvpm/custom"
 platform = "{% if is_windows() %}win{% else %}unix{% endif %}"
-local_build = '{{ system.cwd }}/build' # literal string preserves Windows backslashes
+local_build = '{{ system.cwd }}/build'
 
 # Forward reference works too
 greeting = "Hello {{ vars.name }}"
 name = "yukimemi"
 # greeting → "Hello yukimemi"
 ```
+
+When interpolating `{{ system.cwd }}` into a TOML value, use single quotes
+as in `local_build` above. Double-quoted TOML strings interpret Windows
+backslashes as escape sequences.
 
 **Conditional plugin inclusion** — `{% if %}` excludes plugins from
 `loader.lua` entirely at generate time:

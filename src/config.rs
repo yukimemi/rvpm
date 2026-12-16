@@ -790,19 +790,22 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     // 1. [vars] セクションをテキストベースで抽出 (TOML パーサー不要)
     let vars_toml = extract_vars_section(toml_str);
 
+    // 2. 抽出した TOML から [vars] の初期値を取得する。
     #[derive(Deserialize)]
     struct VarsOnly {
-        vars: toml::Table,
+        vars: Option<toml::Table>,
     }
-    let VarsOnly { mut vars } = toml::from_str(&vars_toml)
+    let parsed: VarsOnly = toml::from_str(&vars_toml)
         .map_err(|e| anyhow::anyhow!("Failed to parse [vars] section: {}", e))?;
+    let mut vars = parsed.vars.unwrap_or_default();
 
+    // 3. system.* と既存の env.* / is_windows を共通コンテキストに登録する。
     let mut context = teravars::system_context();
     let env_map: std::collections::HashMap<_, _> = std::env::vars().collect();
     context.insert("env", &env_map);
     context.insert("is_windows", &cfg!(windows));
 
-    // Render individual strings so substitutions do not have to be JSON-escaped.
+    // 4. JSON のエスケープを介さず、文字列ごとに vars 内の参照を解決する。
     let mut engine = Engine::new();
     match teravars::resolve_in_context_with_max_iter(
         &mut vars,
@@ -818,9 +821,10 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
         }
         Err(err) => return Err(err.into()),
     }
+    // 5. 解決済みの vars を共通コンテキストに登録する。
     context.insert("vars", &vars);
 
-    // `options.browse.readme_command` 用 placeholder (`{{ width }}` 等) を
+    // 6. `options.browse.readme_command` 用 placeholder (`{{ width }}` 等) を
     //    自己参照の literal 値として context に登録する。こうしないと Tera が
     //    未定義変数扱いで空文字列に置換してしまい、外部 renderer に
     //    `--columns ""` のような壊れた引数を渡してしまう。`{{ width }}` を
@@ -830,7 +834,7 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
         context.insert(*key, &literal);
     }
 
-    // 全体を Tera でレンダリング ({% if %} 等が動く)。`render_toml` は raw
+    // 7. 全体を Tera でレンダリング ({% if %} 等が動く)。`render_toml` は raw
     //    TOML の `#` コメントを事前に取り除いてから渡すため、コメント中に
     //    書いた `{{ ... }}` / `{% ... %}` サンプルが誤って評価されない
     //    (`render` だとコメントも生テキストとして Tera に渡り、未定義
@@ -2088,8 +2092,8 @@ cwd = '{{ system.cwd }}'
         let config = parse_config(
             r#"
 [vars]
-quoted = '"value"'
-derived = 'prefix {{ vars.quoted }}'
+quoted = '"wow"'
+derived = 'prefix {{ vars.quoted | replace(from="w", to="W") }}'
 
 [options]
 
@@ -2099,7 +2103,7 @@ name = '{{ vars.derived }}'
 "#,
         )
         .unwrap();
-        assert_eq!(config.plugins[0].name.as_deref(), Some(r#"prefix "value""#));
+        assert_eq!(config.plugins[0].name.as_deref(), Some(r#"prefix "WoW""#));
     }
 
     #[test]
@@ -2230,6 +2234,30 @@ when = "{{ is_windows }}"
             assert_eq!(config.plugins.len(), 1);
             assert_eq!(config.plugins[0].url, "owner/always");
         }
+    }
+
+    #[test]
+    fn test_when_renders_is_windows_function() {
+        let config = parse_config(
+            r#"
+[options]
+
+[[plugins]]
+url = "owner/always"
+
+[[plugins]]
+url = "owner/win-only"
+when = "{{ is_windows() }}"
+"#,
+        )
+        .unwrap();
+        let expected: &[_] = if cfg!(windows) {
+            &["owner/always", "owner/win-only"]
+        } else {
+            &["owner/always"]
+        };
+        let urls: Vec<_> = config.plugins.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(urls, expected);
     }
 
     #[test]
