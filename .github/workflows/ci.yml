@@ -25,6 +25,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      # Opt-in repo-owned build dependency hook (shared contract with pj-rust-gui).
+      # Presence of `.github/actions/setup-build-deps/action.yml` opts in; when
+      # absent, `hashFiles` is empty and the step is skipped.
+      - if: ${{ hashFiles('.github/actions/setup-build-deps/action.yml') != '' }}
+        uses: ./.github/actions/setup-build-deps
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           # Skip cache save on PR runs — the Post step's tar.exe is
@@ -53,6 +58,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      - if: ${{ hashFiles('.github/actions/setup-build-deps/action.yml') != '' }}
+        uses: ./.github/actions/setup-build-deps
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -112,6 +119,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - if: ${{ hashFiles('.github/actions/setup-build-deps/action.yml') != '' }}
+        uses: ./.github/actions/setup-build-deps
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -130,6 +139,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      - if: ${{ hashFiles('.github/actions/setup-build-deps/action.yml') != '' }}
+        uses: ./.github/actions/setup-build-deps
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -153,6 +164,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+      - if: ${{ hashFiles('.github/actions/setup-build-deps/action.yml') != '' }}
+        uses: ./.github/actions/setup-build-deps
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
