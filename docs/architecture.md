@@ -409,8 +409,8 @@ redraw — its spinner and elapsed-time display are time-driven.
 
 ## TOML config templating
 
-`parse_config()` extracts `[vars]` and resolves its string values before
-rendering the whole TOML file. Both passes share teravars' `system.*` context
+`parse_config()` extracts `[vars]` and resolves its keys and string values
+before rendering the whole TOML file. Both passes share teravars' `system.*` context
 and standard functions, including `is_windows()`, `is_linux()`, and `is_mac()`.
 Use conditions inside `[vars]` strings, or put a condition around a plugin's
 `build` and `build_lua` fields to select a hook at config load time. The

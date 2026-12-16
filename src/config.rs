@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::Deserialize;
-use teravars::{Engine, Error as TemplateError};
+use teravars::{Context, Engine};
 
 // `Plugin.setup` が `toml::Value` (中に f64 を含みうる) を持つため `Eq` は付けられない。
 // 比較は test の `assert_eq!` 用途しかないので `PartialEq` で足りる。
@@ -786,6 +786,53 @@ pub(crate) fn extract_vars_section(toml_str: &str) -> String {
     vars_lines.join("\n")
 }
 
+fn render_vars_value(
+    value: &mut toml::Value,
+    engine: &mut Engine,
+    context: &Context,
+) -> teravars::Result<bool> {
+    fn has_template(text: &str) -> bool {
+        text.as_bytes()
+            .windows(2)
+            .any(|pair| matches!(pair, b"{{" | b"{%" | b"{#"))
+    }
+
+    let mut changed = false;
+    match value {
+        toml::Value::String(text) if has_template(text) => {
+            let rendered = engine.render(text, context)?;
+            if rendered != *text {
+                *text = rendered;
+                changed = true;
+            }
+        }
+        toml::Value::Array(items) => {
+            for item in items {
+                changed |= render_vars_value(item, engine, context)?;
+            }
+        }
+        toml::Value::Table(table) => {
+            for (_, item) in table.iter_mut() {
+                changed |= render_vars_value(item, engine, context)?;
+            }
+            if table.keys().any(|key| has_template(key)) {
+                for (key, item) in std::mem::take(table) {
+                    let key = if has_template(&key) {
+                        let rendered = engine.render(&key, context)?;
+                        changed |= rendered != key;
+                        rendered
+                    } else {
+                        key
+                    };
+                    table.insert(key, item);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(changed)
+}
+
 pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     // 1. [vars] セクションをテキストベースで抽出 (TOML パーサー不要)
     let vars_toml = extract_vars_section(toml_str);
@@ -797,7 +844,7 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     }
     let parsed: VarsOnly = toml::from_str(&vars_toml)
         .map_err(|e| anyhow::anyhow!("Failed to parse [vars] section: {}", e))?;
-    let mut vars = parsed.vars.unwrap_or_default();
+    let mut vars = toml::Value::Table(parsed.vars.unwrap_or_default());
 
     // 3. system.* と既存の env.* / is_windows を共通コンテキストに登録する。
     let mut context = teravars::system_context();
@@ -805,24 +852,20 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     context.insert("env", &env_map);
     context.insert("is_windows", &cfg!(windows));
 
-    // 4. JSON のエスケープを介さず、文字列ごとに vars 内の参照を解決する。
+    // 4. 各反復の開始時点の vars を参照し、キーと文字列値を個別に展開する。
     let mut engine = Engine::new();
-    match teravars::resolve_in_context_with_max_iter(
-        &mut vars,
-        &mut engine,
-        &context,
-        MAX_VARS_RESOLVE_ITERATIONS,
-    ) {
-        Ok(()) => {}
-        Err(TemplateError::ResolveNotConverged { iterations }) => {
+    context.insert("vars", &vars);
+    for iteration in 1..=MAX_VARS_RESOLVE_ITERATIONS {
+        if !render_vars_value(&mut vars, &mut engine, &context)? {
+            break;
+        }
+        context.insert("vars", &vars);
+        if iteration == MAX_VARS_RESOLVE_ITERATIONS {
             eprintln!(
-                "Warning: [vars] cross-references did not converge after {iterations} iterations"
+                "Warning: [vars] cross-references did not converge after {iteration} iterations"
             );
         }
-        Err(err) => return Err(err.into()),
     }
-    // 5. 解決済みの vars を共通コンテキストに登録する。
-    context.insert("vars", &vars);
 
     // 6. `options.browse.readme_command` 用 placeholder (`{{ width }}` 等) を
     //    自己参照の literal 値として context に登録する。こうしないと Tera が
@@ -2104,6 +2147,28 @@ name = '{{ vars.derived }}'
         )
         .unwrap();
         assert_eq!(config.plugins[0].name.as_deref(), Some(r#"prefix "WoW""#));
+    }
+
+    #[test]
+    fn test_vars_resolves_templated_keys() {
+        let config = parse_config(
+            r#"
+[vars]
+key = 'channel'
+'{{ vars.key }}' = 'stable'
+entries = [{ '{{ vars.key }}' = '{{ system.os }}' }]
+
+[options]
+
+[[plugins]]
+url = 'owner/repo'
+name = '{{ vars.channel }}'
+dst = '{{ vars.entries[0].channel }}'
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.plugins[0].name.as_deref(), Some("stable"));
+        assert_eq!(config.plugins[0].dst.as_deref(), Some(std::env::consts::OS));
     }
 
     #[test]
