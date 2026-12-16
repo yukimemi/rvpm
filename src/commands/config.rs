@@ -366,8 +366,8 @@ fn fixed_toml_vars(input: &str) -> HashSet<String> {
         return HashSet::new();
     };
 
-    // The loader renders the entire serialized vars object before resolving
-    // lookups. A template anywhere in that object can change keys or values.
+    // A template in [vars] can affect what a later lookup emits. Only
+    // consider substitutions from a static [vars] table safe to reorder.
     let Ok(json) = serde_json::to_string(&vars) else {
         return HashSet::new();
     };
@@ -944,14 +944,13 @@ url = 'owner/unix'
 
     #[test]
     fn config_fmt_skips_plugins_with_conditional_fields_or_array_items() {
-        let protected = "\
-[[plugins]]
+        let protected = r#"[[plugins]]
 lazy = true
 url = 'owner/fields'
-{% if is_windows %}
-on_cmd = 'Win'
+{% if is_windows() %}
+build = 'cmd /c build.bat'
 {% else %}
-on_cmd = 'Unix'
+build_lua = 'require("builder").build()'
 {% endif %}
 
 [[plugins]]
@@ -963,10 +962,17 @@ on_event = [
   'VimEnter',
 {% endif %}
 ]
-";
-        let input = format!("{protected}[[plugins]]\nlazy = true\nurl = 'owner/after'\n");
-        let expected = format!("{protected}[[plugins]]\nurl = 'owner/after'\nlazy = true\n");
-        assert_eq!(format_config(&input).unwrap(), expected);
+"#;
+        let input =
+            format!("[options]\n{protected}[[plugins]]\nlazy = true\nurl = 'owner/after'\n");
+        let expected =
+            format!("[options]\n{protected}[[plugins]]\nurl = 'owner/after'\nlazy = true\n");
+        let formatted = format_config(&input).unwrap();
+        assert_eq!(formatted, expected);
+        assert_eq!(
+            crate::config::parse_config(&formatted).unwrap(),
+            crate::config::parse_config(&input).unwrap()
+        );
     }
 
     #[test]

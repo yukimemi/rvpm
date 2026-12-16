@@ -159,7 +159,7 @@ cond = "vim.fn.has('win32') == 1"
 # result ("true"/"1"/"yes"/"on", case-insensitive) keeps the plugin, anything
 # else drops it ENTIRELY — no clone, no merge, no loader.lua, no dep resolution.
 # `when` (compile-time) and `cond` (runtime) compose: when is checked first.
-# when = "{{ is_windows }}"            # or {{ env.RVPM_ENABLE_DEV }} / {{ vars.enable_custom }}
+# when = "{{ is_windows() }}"          # or {{ env.RVPM_ENABLE_DEV }} / {{ vars.enable_custom }}
 # Per-plugin override of `options.merge_doc` (#119).
 # - Some(true)  → for this plugin, merge `doc/` into `merged/doc/` and route rtp through `views/<plug>/`
 # - Some(false) → opt out of doc-merge even when global default is true

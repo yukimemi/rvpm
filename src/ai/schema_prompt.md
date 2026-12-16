@@ -39,8 +39,14 @@ on_map = [
 ]
 
 cond = "vim.fn.has('win32') == 1"   # optional Lua expression; load only when truthy (runtime)
-when = "{{ is_windows }}"           # optional compile-time gate; Tera-rendered, falsy => plugin excluded entirely (no clone/loader)
+when = "{{ is_windows() }}"         # optional compile-time gate; Tera-rendered, falsy => plugin excluded entirely (no clone/loader)
 ```
+
+Config templates can use `is_windows()`, `is_linux()`, `is_mac()`, and
+`system.*` in both `[vars]` string values and the rest of the config.
+Use `{% if is_windows() %}` inside a plugin entry to select a `build` or
+`build_lua` field. Existing `env.*` lookups and the legacy `is_windows`
+boolean remain supported.
 
 ## Hook file conventions
 

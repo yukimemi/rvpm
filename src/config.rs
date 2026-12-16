@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::Deserialize;
-use teravars::{Context, Engine};
+use teravars::{Engine, Error as TemplateError};
 
 // `Plugin.setup` が `toml::Value` (中に f64 を含みうる) を持つため `Eq` は付けられない。
 // 比較は test の `assert_eq!` 用途しかないので `PartialEq` で足りる。
@@ -517,7 +517,7 @@ pub struct Plugin {
     /// 一切行われない。両方指定した場合、`when` が先 (compile-time) に評価され、
     /// 通過したら `cond` が従来どおり runtime guard として残る。
     ///
-    /// 例: `when = "{{ is_windows }}"` / `when = "{{ env.RVPM_ENABLE_DEV }}"` /
+    /// 例: `when = "{{ is_windows() }}"` / `when = "{{ env.RVPM_ENABLE_DEV }}"` /
     /// `when = "{{ vars.enable_custom }}"`。
     pub when: Option<String>,
     /// dev = true のプラグインは sync/update をスキップする。
@@ -790,56 +790,37 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     // 1. [vars] セクションをテキストベースで抽出 (TOML パーサー不要)
     let vars_toml = extract_vars_section(toml_str);
 
-    // 2. vars を TOML パースして初期値を取得
     #[derive(Deserialize)]
     struct VarsOnly {
-        vars: Option<serde_json::Value>,
+        vars: toml::Table,
     }
-    let vars_parsed: VarsOnly = toml::from_str(&vars_toml)
+    let VarsOnly { mut vars } = toml::from_str(&vars_toml)
         .map_err(|e| anyhow::anyhow!("Failed to parse [vars] section: {}", e))?;
 
-    // 3. env + is_windows を先に用意 (vars 内でも参照可能にする)
-    let mut env_map = std::collections::HashMap::new();
-    for (key, value) in std::env::vars() {
-        env_map.insert(key, value);
-    }
-
-    // 4. vars 内の相互参照を反復レンダリングで解決
-    let mut vars_value = vars_parsed
-        .vars
-        .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-    // Keep the legacy `is_windows` and `env` values alongside teravars'
-    // standard functions in both the vars pass and the whole-config pass.
-    let mut engine = Engine::new();
-    let mut converged = false;
-    for _ in 0..MAX_VARS_RESOLVE_ITERATIONS {
-        let mut ctx = Context::new();
-        ctx.insert("vars", &vars_value);
-        ctx.insert("env", &env_map);
-        ctx.insert("is_windows", &cfg!(windows));
-        let vars_str = serde_json::to_string(&vars_value)?;
-        let rendered_str = engine.render(&vars_str, &ctx)?;
-        let new_value: serde_json::Value = serde_json::from_str(&rendered_str)?;
-        if new_value == vars_value {
-            converged = true;
-            break;
-        }
-        vars_value = new_value;
-    }
-    if !converged {
-        eprintln!(
-            "Warning: [vars] cross-references did not converge after {} iterations",
-            MAX_VARS_RESOLVE_ITERATIONS
-        );
-    }
-
-    // 5. Tera Context の構築 (解決済み vars + env + is_windows)
-    let mut context = Context::new();
-    context.insert("vars", &vars_value);
-    context.insert("is_windows", &cfg!(windows));
+    let mut context = teravars::system_context();
+    let env_map: std::collections::HashMap<_, _> = std::env::vars().collect();
     context.insert("env", &env_map);
+    context.insert("is_windows", &cfg!(windows));
 
-    // 6. `options.browse.readme_command` 用 placeholder (`{{ width }}` 等) を
+    // Render individual strings so substitutions do not have to be JSON-escaped.
+    let mut engine = Engine::new();
+    match teravars::resolve_in_context_with_max_iter(
+        &mut vars,
+        &mut engine,
+        &context,
+        MAX_VARS_RESOLVE_ITERATIONS,
+    ) {
+        Ok(()) => {}
+        Err(TemplateError::ResolveNotConverged { iterations }) => {
+            eprintln!(
+                "Warning: [vars] cross-references did not converge after {iterations} iterations"
+            );
+        }
+        Err(err) => return Err(err.into()),
+    }
+    context.insert("vars", &vars);
+
+    // `options.browse.readme_command` 用 placeholder (`{{ width }}` 等) を
     //    自己参照の literal 値として context に登録する。こうしないと Tera が
     //    未定義変数扱いで空文字列に置換してしまい、外部 renderer に
     //    `--columns ""` のような壊れた引数を渡してしまう。`{{ width }}` を
@@ -849,7 +830,7 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
         context.insert(*key, &literal);
     }
 
-    // 7. 全体を Tera でレンダリング ({% if %} 等が動く)。`render_toml` は raw
+    // 全体を Tera でレンダリング ({% if %} 等が動く)。`render_toml` は raw
     //    TOML の `#` コメントを事前に取り除いてから渡すため、コメント中に
     //    書いた `{{ ... }}` / `{% ... %}` サンプルが誤って評価されない
     //    (`render` だとコメントも生テキストとして Tera に渡り、未定義
@@ -1776,16 +1757,19 @@ dst = "{{ vars.base }}/plenary"
             std::env::set_var("RVPM_TEST_ENV", "hello");
         }
         let toml_content = r#"
+[vars]
+from_env = '{{ env.RVPM_TEST_ENV }}_{{ is_windows }}'
+
 [options]
 
 [[plugins]]
 name = "test"
 url = "repo"
-dst = "{{ env.RVPM_TEST_ENV }}_{{ is_windows }}"
+dst = "{{ env.RVPM_TEST_ENV }}_{{ is_windows }}_{{ vars.from_env }}"
 "#;
 
         let config = parse_config(toml_content).unwrap();
-        let expected_dst = format!("hello_{}", cfg!(windows));
+        let expected_dst = format!("hello_{0}_hello_{0}", cfg!(windows));
         assert_eq!(config.plugins[0].dst, Some(expected_dst));
     }
 
@@ -1793,7 +1777,7 @@ dst = "{{ env.RVPM_TEST_ENV }}_{{ is_windows }}"
     fn test_parse_config_does_not_html_escape_rendered_values() {
         // parse_config renders the whole config through teravars::Engine. The
         // old code passed `Tera::one_off(.., false)` to force autoescape off;
-        // `Engine::new_minimal().render` must preserve that. Pin the guarantee:
+        // `Engine::render` must preserve that. Pin the guarantee:
         // a `{{ }}` value containing &/</> must survive verbatim, not turn into
         // &amp; / &lt; / &gt;. (Quotes are left out — they'd break the TOML
         // re-parse whether escaped or not, which is unrelated to autoescape.)
@@ -1836,13 +1820,17 @@ name = "app" # trailing comment with {{ vars.also_not_defined }}
 [options]
 
 [[plugins]]
-name = "test"
+name = "{% raw %}{{ vars.not_defined_anywhere }}{% endraw %}"
 url = "repo"
 dst = "{{ vars.name }}"
 "#;
 
         let config = parse_config(toml_content).unwrap();
         assert_eq!(config.plugins[0].dst.as_deref(), Some("app"));
+        assert_eq!(
+            config.plugins[0].name.as_deref(),
+            Some("{{ vars.not_defined_anywhere }}")
+        );
     }
 
     #[test]
@@ -2020,13 +2008,121 @@ dst = "{{ vars.full }}/repo"
         .unwrap();
         let parsed: toml::Value = toml::from_str(&rendered).unwrap();
         for (key, expected) in [
-            ("windows", cfg!(windows)),
-            ("linux", cfg!(target_os = "linux")),
-            ("mac", cfg!(target_os = "macos")),
+            ("windows", std::env::consts::OS == "windows"),
+            ("linux", std::env::consts::OS == "linux"),
+            ("mac", std::env::consts::OS == "macos"),
             ("legacy", cfg!(windows)),
         ] {
             assert_eq!(parsed["options"][key].as_bool(), Some(expected));
         }
+    }
+
+    #[test]
+    fn test_tera_os_helpers_in_vars_and_build_hooks() {
+        let config = parse_config(
+            r#"
+[vars]
+platform = "{% if is_windows() %}windows{% elif is_linux() %}linux{% elif is_mac() %}macos{% else %}other{% endif %}"
+path = '{{ vars.paths.cwd }}/build'
+[vars.paths]
+cwd = '{{ system.cwd }}'
+
+[options]
+
+[[plugins]]
+url = "owner/repo"
+name = '{{ vars.platform }}'
+dst = '{{ vars.path }}'
+{% if is_windows() %}
+build = 'cmd /c build.bat'
+{% elif is_linux() %}
+build_lua = 'require("builder").linux()'
+{% elif is_mac() %}
+build = './build-macos.sh'
+{% else %}
+build_lua = 'require("builder").portable()'
+{% endif %}
+"#,
+        )
+        .unwrap();
+
+        let (platform, build, build_lua) = match std::env::consts::OS {
+            "windows" => ("windows", Some("cmd /c build.bat"), None),
+            "linux" => ("linux", None, Some(r#"require("builder").linux()"#)),
+            "macos" => ("macos", Some("./build-macos.sh"), None),
+            _ => ("other", None, Some(r#"require("builder").portable()"#)),
+        };
+        let plugin = &config.plugins[0];
+        assert_eq!(plugin.name.as_deref(), Some(platform));
+        assert_eq!(plugin.build.as_deref(), build);
+        assert_eq!(plugin.build_lua.as_deref(), build_lua);
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(plugin.dst, Some(format!("{}/build", cwd.display())));
+    }
+
+    #[test]
+    fn test_tera_system_context_in_config() {
+        let rendered = render_config(
+            r#"
+[options]
+os = '{{ system.os }}'
+arch = '{{ system.arch }}'
+user = '{{ system.user }}'
+host = '{{ system.host }}'
+cwd = '{{ system.cwd }}'
+"#,
+        )
+        .unwrap();
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        let options = &parsed["options"];
+        let system = teravars::SystemInfo::current();
+        assert_eq!(options["os"].as_str(), Some(std::env::consts::OS));
+        assert_eq!(options["arch"].as_str(), Some(std::env::consts::ARCH));
+        assert_eq!(options["user"].as_str(), Some(system.user.as_str()));
+        assert_eq!(options["host"].as_str(), Some(system.host.as_str()));
+        assert_eq!(options["cwd"].as_str(), Some(system.cwd.as_str()));
+    }
+
+    #[test]
+    fn test_vars_references_preserve_quotes() {
+        let config = parse_config(
+            r#"
+[vars]
+quoted = '"value"'
+derived = 'prefix {{ vars.quoted }}'
+
+[options]
+
+[[plugins]]
+url = 'owner/repo'
+name = '{{ vars.derived }}'
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.plugins[0].name.as_deref(), Some(r#"prefix "value""#));
+    }
+
+    #[test]
+    fn test_vars_non_convergence_keeps_partial_values() {
+        let config = parse_config(
+            r#"
+[vars]
+growing = 'x{{ vars.growing }}'
+stable = 'resolved'
+
+[options]
+
+[[plugins]]
+url = 'owner/repo'
+name = '{{ vars.stable }}'
+dst = '{{ vars.growing }}'
+"#,
+        )
+        .unwrap();
+        let plugin = &config.plugins[0];
+        assert_eq!(plugin.name.as_deref(), Some("resolved"));
+        let prefix = "x".repeat(1 << MAX_VARS_RESOLVE_ITERATIONS);
+        assert_eq!(plugin.dst, Some(format!("{prefix}{{{{ vars.growing }}}}")));
     }
 
     #[test]
