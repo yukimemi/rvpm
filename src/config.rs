@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::Deserialize;
-use teravars::{Context, Engine};
+use teravars::Engine;
 
 // `Plugin.setup` が `toml::Value` (中に f64 を含みうる) を持つため `Eq` は付けられない。
 // 比較は test の `assert_eq!` 用途しかないので `PartialEq` で足りる。
@@ -798,7 +798,8 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     let vars_parsed: VarsOnly = toml::from_str(&vars_toml)
         .map_err(|e| anyhow::anyhow!("Failed to parse [vars] section: {}", e))?;
 
-    // 3. env + is_windows を先に用意 (vars 内でも参照可能にする)
+    // 3. system.* と env + is_windows を先に用意 (vars 内でも参照可能にする)
+    let system = teravars::system_context();
     let mut env_map = std::collections::HashMap::new();
     for (key, value) in std::env::vars() {
         env_map.insert(key, value);
@@ -813,7 +814,7 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     let mut engine = Engine::new();
     let mut converged = false;
     for _ in 0..MAX_VARS_RESOLVE_ITERATIONS {
-        let mut ctx = Context::new();
+        let mut ctx = system.clone();
         ctx.insert("vars", &vars_value);
         ctx.insert("env", &env_map);
         ctx.insert("is_windows", &cfg!(windows));
@@ -833,8 +834,8 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
         );
     }
 
-    // 5. Tera Context の構築 (解決済み vars + env + is_windows)
-    let mut context = Context::new();
+    // 5. Tera Context の構築 (system.* + 解決済み vars + env + is_windows)
+    let mut context = system;
     context.insert("vars", &vars_value);
     context.insert("is_windows", &cfg!(windows));
     context.insert("env", &env_map);
@@ -2010,6 +2011,26 @@ dst = "{{ vars.full }}/repo"
 "#;
         let config = parse_config(toml).unwrap();
         assert_eq!(config.plugins[0].dst, Some("/tmp/plugins/repo".to_string()));
+    }
+
+    #[test]
+    fn test_tera_system_context_in_both_passes() {
+        let config = parse_config(
+            r#"
+[vars]
+platform = "{{ system.os }}"
+
+[options]
+
+[[plugins]]
+url = "owner/repo"
+name = "{{ vars.platform }}-{{ system.arch }}"
+when = "{% if system.user is string and system.host is string and system.cwd is string %}true{% endif %}"
+"#,
+        )
+        .unwrap();
+        let expected = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        assert_eq!(config.plugins[0].name.as_deref(), Some(expected.as_str()));
     }
 
     #[test]

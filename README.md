@@ -637,6 +637,17 @@ and more.
 | `env.*` | string | Environment variables (e.g. `{{ env.HOME }}`) |
 | `is_windows` | bool | `true` on Windows, `false` otherwise |
 
+Teravars provides `system.os`, `system.arch`, `system.user`, `system.host`,
+and `system.cwd` during both `[vars]` resolution and full-config rendering.
+For example, a template can use `{{ system.os }}-{{ system.arch }}`.
+Substitutions are not automatically escaped. Prefer `system.cwd` in
+conditions: interpolating a path with backslashes or quotes can break
+`[vars]` resolution (which renders JSON) or the final TOML parse.
+
+If a host-dependent condition changes which plugins are active, use separate
+lockfiles for those configurations. `rvpm sync` prunes pins for inactive
+plugins when it saves the lockfile.
+
 **Variables referencing other variables** — including forward references:
 
 ```toml
