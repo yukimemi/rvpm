@@ -631,8 +631,8 @@ it up.
 ### CI workflow
 
 `.github/workflows/ci.yml` is also kata-managed. The source lives
-in `yukimemi/pj-rust/.github/workflows/ci.yml.template` (the
-`.template` suffix keeps GitHub Actions from running the source
+in `yukimemi/pj-rust/.github/workflows/ci.yml.tera` (the
+`.tera` suffix keeps GitHub Actions from running the source
 itself in pj-rust); each Rust project receives the rendered
 `ci.yml` via `kata apply`. Action versions are bumped centrally
 by Renovate at `yukimemi/pj-rust` and propagate down on the next
@@ -640,6 +640,13 @@ apply, so don't bump them locally — Renovate is configured
 (via the kata-distributed `renovate.json`) to ignore
 `.github/workflows/ci.yml` and `.github/workflows/release.yml`
 in each PJ to avoid the bump→clobber loop.
+
+To install OS-specific build dependencies in CI, commit a composite action
+at `.github/actions/setup-build-deps/action.yml` (exact `.yml` path).
+Keep per-OS setup in that action, not in the kata-managed workflow.
+Jobs that compile, check, or test with Cargo run it after checkout and
+toolchain setup, before Cargo runs. Without the file, CI skips the step;
+no extra configuration is needed.
 
 ### Releasing: version bump PR + auto-tag
 
