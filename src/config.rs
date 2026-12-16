@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde::Deserialize;
+use std::hash::{BuildHasher, RandomState};
 use teravars::{Context, Engine};
 
 // `Plugin.setup` が `toml::Value` (中に f64 を含みうる) を持つため `Eq` は付けられない。
@@ -786,51 +787,64 @@ pub(crate) fn extract_vars_section(toml_str: &str) -> String {
     vars_lines.join("\n")
 }
 
-fn render_vars_value(
-    value: &mut toml::Value,
-    engine: &mut Engine,
-    context: &Context,
-) -> teravars::Result<bool> {
-    fn has_template(text: &str) -> bool {
-        text.as_bytes()
-            .windows(2)
-            .any(|pair| matches!(pair, b"{{" | b"{%" | b"{#"))
+fn write_vars_template(value: &serde_json::Value, boundary: &str, template: &mut String) {
+    use serde_json::Value;
+
+    fn write_string(text: &str, boundary: &str, template: &mut String) {
+        template.push_str(boundary);
+        template.push_str(text);
+        template.push_str(boundary);
     }
 
-    let mut changed = false;
     match value {
-        toml::Value::String(text) if has_template(text) => {
-            let rendered = engine.render(text, context)?;
-            if rendered != *text {
-                *text = rendered;
-                changed = true;
-            }
-        }
-        toml::Value::Array(items) => {
-            for item in items {
-                changed |= render_vars_value(item, engine, context)?;
-            }
-        }
-        toml::Value::Table(table) => {
-            for (_, item) in table.iter_mut() {
-                changed |= render_vars_value(item, engine, context)?;
-            }
-            if table.keys().any(|key| has_template(key)) {
-                for (key, item) in std::mem::take(table) {
-                    let key = if has_template(&key) {
-                        let rendered = engine.render(&key, context)?;
-                        changed |= rendered != key;
-                        rendered
-                    } else {
-                        key
-                    };
-                    table.insert(key, item);
+        Value::String(text) => write_string(text, boundary, template),
+        Value::Array(items) => {
+            template.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index != 0 {
+                    template.push(',');
                 }
+                write_vars_template(item, boundary, template);
             }
+            template.push(']');
         }
-        _ => {}
+        Value::Object(table) => {
+            template.push('{');
+            for (index, (key, item)) in table.iter().enumerate() {
+                if index != 0 {
+                    template.push(',');
+                }
+                write_string(key, boundary, template);
+                template.push(':');
+                write_vars_template(item, boundary, template);
+            }
+            template.push('}');
+        }
+        scalar => template.push_str(&scalar.to_string()),
     }
-    Ok(changed)
+}
+
+fn render_vars(
+    vars: &serde_json::Value,
+    engine: &mut Engine,
+    context: &Context,
+) -> Result<serde_json::Value> {
+    // One template preserves Tera state across entries. A fresh boundary marks
+    // string spans so JSON escaping happens only after the template has run.
+    let boundary = format!("\0{:016x}\0", RandomState::new().hash_one(()));
+    let mut template = String::new();
+    write_vars_template(vars, &boundary, &mut template);
+    let rendered = engine.render(&template, context)?;
+
+    let mut json = Vec::with_capacity(rendered.len());
+    for (index, span) in rendered.split(&boundary).enumerate() {
+        if index % 2 == 0 {
+            json.extend_from_slice(span.as_bytes());
+        } else {
+            serde_json::to_writer(&mut json, span)?;
+        }
+    }
+    Ok(serde_json::from_slice(&json)?)
 }
 
 pub(crate) fn render_config(toml_str: &str) -> Result<String> {
@@ -840,11 +854,13 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     // 2. 抽出した TOML から [vars] の初期値を取得する。
     #[derive(Deserialize)]
     struct VarsOnly {
-        vars: Option<toml::Table>,
+        vars: Option<serde_json::Value>,
     }
     let parsed: VarsOnly = toml::from_str(&vars_toml)
         .map_err(|e| anyhow::anyhow!("Failed to parse [vars] section: {}", e))?;
-    let mut vars = toml::Value::Table(parsed.vars.unwrap_or_default());
+    let mut vars = parsed
+        .vars
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
 
     // 3. system.* と既存の env.* / is_windows を共通コンテキストに登録する。
     let mut context = teravars::system_context();
@@ -852,13 +868,15 @@ pub(crate) fn render_config(toml_str: &str) -> Result<String> {
     context.insert("env", &env_map);
     context.insert("is_windows", &cfg!(windows));
 
-    // 4. 各反復の開始時点の vars を参照し、キーと文字列値を個別に展開する。
+    // 4. 各反復で [vars] 全体を展開する。
     let mut engine = Engine::new();
     context.insert("vars", &vars);
     for iteration in 1..=MAX_VARS_RESOLVE_ITERATIONS {
-        if !render_vars_value(&mut vars, &mut engine, &context)? {
+        let next = render_vars(&vars, &mut engine, &context)?;
+        if next == vars {
             break;
         }
+        vars = next;
         context.insert("vars", &vars);
         if iteration == MAX_VARS_RESOLVE_ITERATIONS {
             eprintln!(
@@ -2169,6 +2187,28 @@ dst = '{{ vars.entries[0].channel }}'
         .unwrap();
         assert_eq!(config.plugins[0].name.as_deref(), Some("stable"));
         assert_eq!(config.plugins[0].dst.as_deref(), Some(std::env::consts::OS));
+    }
+
+    #[test]
+    fn test_vars_shares_tera_state_across_array_items() {
+        let config = parse_config(
+            r#"
+[vars]
+items = ['{% set label = true %}', '{{ label }}', '{{ system.cwd }}']
+
+[options]
+
+[[plugins]]
+url = 'owner/repo'
+when = '{{ vars.items[1] }}'
+dst = '{{ vars.items[2] }}'
+"#,
+        )
+        .unwrap();
+        let plugin = &config.plugins[0];
+        assert_eq!(plugin.url, "owner/repo");
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(plugin.dst.as_deref(), Some(cwd.to_string_lossy().as_ref()));
     }
 
     #[test]
