@@ -307,7 +307,7 @@ separate, hand-maintained list and is not affected by this command.
 | `depends` | `string[]` | none | Plugins that must be loaded before this one. Accepts `display_name` (e.g. `"snacks.nvim"`) or `url` (e.g. `"folke/snacks.nvim"`). Eager → lazy dep auto-promotes the dep to eager (with a warning); lazy → lazy dep loads dep first inside the trigger callback |
 | `opts` | `table` | none | Options handed to the plugin's `setup()`. **The presence of the field is the switch** — when it is set, rvpm emits `require("<main>").setup(<opts>)` for this plugin, and `opts = {}` means "call setup with no options" (the same convention as lazy.nvim's `opts`). Omit the field entirely and rvpm never calls setup (your `after.lua` stays in charge, as before). The value is converted to a **Lua table literal at `generate` time**, so it can only hold data — a Lua function / callback / `vim.*` call has no TOML representation and belongs in `after.lua`. Ordering is **setup → `after.lua`**, so `after.lua` is where you extend or override an already-set-up plugin. The module to require is resolved at generate time too; when resolution fails rvpm warns and skips only that setup call |
 | `main` | `string` | auto | Explicit override of the module `opts` is passed to (`require("<main>").setup(...)`). Resolution normally happens at `generate` time from the plugin's `lua/` tree (lazy.nvim's `main` rules), so set this only when that resolution fails (rvpm warns and tells you) or picks the wrong module |
-| `when` | `string` | none | **Compile-time** exclusion condition, evaluated at `generate` / `sync` after Tera rendering. If the rendered string is truthy (`"true"` / `"1"` / `"yes"` / `"on"`, case-insensitive) the plugin is kept; anything else (`"false"` / `"0"` / empty) removes it **entirely** — no clone, no merge, no `loader.lua`, not in dependency resolution. Use Tera to gate on OS / env / vars: `when = "{{ is_windows() }}"`, `when = "{{ env.RVPM_ENABLE_DEV }}"`, `when = "{{ vars.enable_custom }}"`. Contrast with `cond` (runtime). Both may be set: `when` is checked first, and if it passes, `cond` still wraps the generated Lua |
+| `when` | `string` | none | **Compile-time** exclusion condition, evaluated at `generate` / `sync` after Tera rendering. If the rendered string is truthy (`"true"` / `"1"` / `"yes"` / `"on"`, case-insensitive) the plugin is kept; anything else (`"false"` / `"0"` / empty) removes it **entirely** — no clone, no merge, no `loader.lua`, not in dependency resolution. Use Tera to gate on OS / env / vars: `when = "{{ is_windows }}"`, `when = "{{ env.RVPM_ENABLE_DEV }}"`, `when = "{{ vars.enable_custom }}"`. Contrast with `cond` (runtime). Both may be set: `when` is checked first, and if it passes, `cond` still wraps the generated Lua |
 | `cond` | `string` | none | Lua expression. When set, the plugin's loader code is wrapped in `if <cond> then ... end` |
 | `build` | `string` | none | Shell command to run after clone / update. Vim-style `:Cmd` is invoked via `nvim --headless` with the plugin and its transitive depends on `runtimepath`. 5-minute timeout. Failures are reported in the sync summary but don't stop other plugins (resilience) |
 | `build_lua` | `string` | none | Lua snippet to run after clone / update, **after** the shell `build` if both are set. Invoked via `nvim --headless -u NONE -l <tmp.lua>` with the plugin and its transitive depends appended to `runtimepath`. `vim.fn.stdpath("data")` etc. resolve to the user's real data dir (no `--clean`), so plugins like `blink.cmp` that install native libs into `{stdpath('data')}/site/lib/` work as expected. Both `build_lua = "require('blink.cmp').build():wait(60000)"` (statement form) and `build_lua = "function() require('blink.cmp').build():wait(60000) end"` (lazy.nvim function form, auto-unwrapped) are accepted |
@@ -622,23 +622,25 @@ lazy = true
 </details>
 
 <details>
-<summary><b>Tera templates — vars, env, OS helpers, conditionals</b></summary>
+<summary><b>Tera templates — vars, env, conditionals</b></summary>
 
-rvpm resolves `[vars]` first, then renders the full `config.toml` with
-[Tera](https://keats.github.io/tera/) before parsing it. Both passes support
-these variables and functions:
+The entire `config.toml` is processed by
+[Tera](https://keats.github.io/tera/) before TOML parsing. You can use
+`{{ vars.xxx }}`, `{{ env.HOME }}`, `{{ is_windows }}`, `{% if %}` blocks,
+and more.
 
-| Variable or function | Type | Description |
+**Available context:**
+
+| Variable | Type | Description |
 |---|---|---|
 | `vars.*` | any | User-defined variables from `[vars]` |
 | `env.*` | string | Environment variables (e.g. `{{ env.HOME }}`) |
-| `is_windows()`, `is_linux()`, `is_mac()` | bool | Whether rvpm is running on Windows, Linux, or macOS, respectively |
-| `system.os`, `system.arch` | string | OS and CPU architecture (e.g. `linux` and `x86_64`) |
-| `system.user`, `system.host`, `system.cwd` | string | Username, hostname, and rvpm's current working directory |
+| `is_windows` | bool | `true` on Windows, `false` otherwise |
 
-Prefer `is_windows()` in new configs. The legacy `is_windows` boolean still
-works in both `{% if is_windows %}` and `{{ is_windows }}`. The `env.*` lookup
-is unchanged.
+Teravars provides `system.os`, `system.arch`, `system.user`, `system.host`,
+and `system.cwd` during both `[vars]` resolution and full-config rendering.
+For example, a template can use `{{ system.os }}-{{ system.arch }}`.
+TOML quoting and escaping rules are unchanged.
 
 **Variables referencing other variables** — including forward references:
 
@@ -646,18 +648,12 @@ is unchanged.
 [vars]
 base = "~/.cache/rvpm"
 full = "{{ vars.base }}/custom"   # → "~/.cache/rvpm/custom"
-platform = "{% if is_windows() %}win{% else %}unix{% endif %}"
-local_build = '{{ system.cwd }}/build'
 
 # Forward reference works too
 greeting = "Hello {{ vars.name }}"
 name = "yukimemi"
 # greeting → "Hello yukimemi"
 ```
-
-When interpolating `{{ system.cwd }}` into a TOML value, use single quotes
-as in `local_build` above. Double-quoted TOML strings interpret Windows
-backslashes as escape sequences.
 
 **Conditional plugin inclusion** — `{% if %}` excludes plugins from
 `loader.lua` entirely at generate time:
@@ -683,33 +679,22 @@ on_event = "InsertEnter"
 {% endif %}
 ```
 
-**Platform-specific plugins and build hooks:**
+**Platform-specific plugins:**
 
 ```toml
-{% if is_windows() %}
+{% if is_windows %}
 [[plugins]]
 url = "thinca/vim-winenv"
 {% endif %}
 
 [[plugins]]
 url = "folke/snacks.nvim"
-cond = "{{ is_windows() }}"  # runtime cond: kept in loader but guarded
+cond = "{{ is_windows }}"  # runtime cond: kept in loader but guarded
 
 [[plugins]]
 url = "owner/win-only.nvim"
-when = "{{ is_windows() }}"  # compile-time: excluded entirely off Windows
-
-[[plugins]]
-url = "owner/native.nvim"
-{% if is_windows() %}
-build = "cmd /c build.bat"
-{% elif is_linux() or is_mac() %}
-build_lua = 'require("native").build()'
-{% endif %}
+when = "{{ is_windows }}"  # compile-time: excluded entirely off Windows
 ```
-
-Put conditions for `[vars]` inside TOML string values. To select a build
-hook, put the condition around `build` or `build_lua` inside `[[plugins]]`.
 
 > **`{% if %}` vs `when` vs `cond`**: `{% if %}` and `when` both remove
 > the plugin entirely at generate time — no clone, no merge, not in

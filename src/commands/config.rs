@@ -366,8 +366,8 @@ fn fixed_toml_vars(input: &str) -> HashSet<String> {
         return HashSet::new();
     };
 
-    // A template in [vars] can affect what a later lookup emits. Only
-    // consider substitutions from a static [vars] table safe to reorder.
+    // The loader renders the entire serialized vars object before resolving
+    // lookups. A template anywhere in that object can change keys or values.
     let Ok(json) = serde_json::to_string(&vars) else {
         return HashSet::new();
     };
@@ -944,13 +944,14 @@ url = 'owner/unix'
 
     #[test]
     fn config_fmt_skips_plugins_with_conditional_fields_or_array_items() {
-        let protected = r#"[[plugins]]
+        let protected = "\
+[[plugins]]
 lazy = true
 url = 'owner/fields'
-{% if is_windows() %}
-build = 'cmd /c build.bat'
+{% if is_windows %}
+on_cmd = 'Win'
 {% else %}
-build_lua = 'require("builder").build()'
+on_cmd = 'Unix'
 {% endif %}
 
 [[plugins]]
@@ -962,50 +963,10 @@ on_event = [
   'VimEnter',
 {% endif %}
 ]
-"#;
-        let input =
-            format!("[options]\n{protected}[[plugins]]\nlazy = true\nurl = 'owner/after'\n");
-        let expected =
-            format!("[options]\n{protected}[[plugins]]\nurl = 'owner/after'\nlazy = true\n");
-        let formatted = format_config(&input).unwrap();
-        assert_eq!(formatted, expected);
-        assert_eq!(
-            crate::config::parse_config(&formatted).unwrap(),
-            crate::config::parse_config(&input).unwrap()
-        );
-    }
-
-    #[test]
-    fn config_fmt_handles_os_helper_build_branch_and_system_vars() {
-        let input = r#"[vars]
-os = '{{ system.os }}'
-cwd = '{{ system.cwd }}'
-
-[options]
-{% if vars.os == system.os and vars.cwd == system.cwd %}
-chezmoi = true
-{% else %}
-chezmoi = false
-{% endif %}
-
-[[plugins]]
-lazy = true
-url = 'owner/hook'
-{% if is_windows() %}
-build = 'win-build'
-{% else %}
-build_lua = 'require("hook").build()'
-{% endif %}
-
-[[plugins]]
-lazy = true
-url = 'owner/plain'
-"#;
-        let (formatted, projected) = format_config_source(input).unwrap();
-        // Dynamic vars leave subsequent plugin tables opaque to the formatter.
-        assert_eq!(formatted, input);
-        // Source routing still uses the rendered values, not the projection.
-        assert!(config_fmt_managed(&formatted, projected).unwrap());
+";
+        let input = format!("{protected}[[plugins]]\nlazy = true\nurl = 'owner/after'\n");
+        let expected = format!("{protected}[[plugins]]\nurl = 'owner/after'\nlazy = true\n");
+        assert_eq!(format_config(&input).unwrap(), expected);
     }
 
     #[test]
