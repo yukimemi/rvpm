@@ -3,7 +3,7 @@ applied_at = "2026-12-18T03:21:47.505253533Z"
 
 [[templates]]
 source = "github.com/yukimemi/pj-base"
-rev = "97f88945d9c7c8efd0986e01acefc2f1c01b696f"
+rev = "4fc461379b7539f24276364805781838b92258a2"
 version = "0.18.0"
 
 [[templates]]
