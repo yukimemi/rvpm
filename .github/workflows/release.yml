@@ -101,7 +101,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v3.0.6
+      - uses: softprops/action-gh-release@v3.1.0
         with:
           files: dist/*
           generate_release_notes: true
