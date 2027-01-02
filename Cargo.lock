@@ -2635,9 +2635,9 @@ dependencies = [
 
 [[package]]
 name = "kaishin"
-version = "0.7.5"
+version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f70f9fcb2f5f448ea0fcd48bfc64e86e1c9b93e7591df30c7a6334caa68a02a"
+checksum = "d067f7ba85d477933a52c1beb4c0b371bc3518c7e5f61f48efcfaa4ddb42a27f"
 dependencies = [
  "anyhow",
  "console",
@@ -2651,7 +2651,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
