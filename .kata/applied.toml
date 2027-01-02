@@ -1,9 +1,9 @@
 preset = "github.com/yukimemi/pj-presets:rust-cli"
-applied_at = "2026-12-29T03:29:31.202680708Z"
+applied_at = "2027-01-02T03:21:43.034298026Z"
 
 [[templates]]
 source = "github.com/yukimemi/pj-base"
-rev = "4fc461379b7539f24276364805781838b92258a2"
+rev = "83310b970fba103bbfaed8553a745c173e7c7937"
 version = "0.18.0"
 
 [[templates]]
@@ -33,7 +33,7 @@ content_hash = "486c974de88903113ed99b4e643432b7050e88f1031276f5263e8da7b43fe11e
 content_hash = "6d380d1ecc2f882c2011429d548a6f3c774b74f0c757d884453e4667172acc2a"
 
 [files.".github/workflows/apm-bump.yml"]
-content_hash = "1060fe98a399cc7d197fac1bfd514b060b68a6b024878f819a8395d0a8e326c2"
+content_hash = "78d01ae27bf2bb860b37cd7dd0584534b2deea56c9f0e4b68d08ba7247d50168"
 
 [files.".github/workflows/auto-tag.yml"]
 content_hash = "4e2735f40c2ae61014810159a2458da2edc1646589f5f65d9f2f3d099366c9a8"
@@ -48,7 +48,7 @@ content_hash = "4a8e47aabb3cdf2a59030d5194467022f0efb53bb1819d4495752020d10be773
 content_hash = "7bb6c538ec5c2688e01b54e983232fa99f65e24ee16172c4270341345cbdac34"
 
 [files.".github/workflows/kata-apply.yml"]
-content_hash = "6f830e83fba4eb43b85d6476c2a41900218b7e59b64d86b623ec63e7f610fa9a"
+content_hash = "afd2bc1d7afe124e9b0dd209747285dde5ac62f6832fad9227b6a6ceaa103d0a"
 
 [files.".github/workflows/release.yml"]
 content_hash = "3759f1bb74b055c81d181e5ad02d95377307ef94226efb16823a04220a731d2b"
